@@ -18,7 +18,7 @@ export TERM='screen-256color'
 # EMACS ###############################################################
 
 emacs_daemon()   { emacsclient -e 0 >/dev/null || emacs --daemon "$@"; }
-emacs_die()      { exec emacsclient -e '(kill-emacs)'; }
+emacs_die()      { emacsclient -e '(kill-emacs)'; }
 emacs_client()   { emacs_daemon; emacsclient "$@"; }
 emacs_gui()      { emacs_client -c "$@"; }
 emacs_existing() { emacs_client -n "$@"; }
@@ -43,17 +43,28 @@ emacs_backup() {
 }
 
 emacs_prepare() {
-    [ -e "$XDG_CONFIG_HOME/emacs" ] || [ -e "$HOME/.emacs.d" ] && return 0
-    mkdir -p "$XDG_CONFIG_HOME/emacs"
     if [ -z "$FRESH" ]; then
-        tmp=$(mktemp /tmp/emacs-backup-XXXXXX.zip)
-        echo "Downloading latest emacs backup from $EMACS_BACKUP..."
-        if curl -fL "$EMACS_BACKUP" -o "$tmp"; then
-            unzip -q "$tmp" -d "$XDG_CONFIG_HOME/emacs"
-            rm -f "$tmp"
-        else
-            rm -f "$tmp"
+        [ -e "$XDG_CONFIG_HOME/emacs" ] ||
+            [ -e "$HOME/.emacs.d" ] && return 0
+    fi
+    if [ -e "$XDG_CONFIG_HOME/emacs" ]; then
+        printf '%s already exists. ' "$XDG_CONFIG_HOME/emacs"
+        printf 'Delete and redownload? [y/N] '
+        read -r inp
+        if [ "$inp" != y ]; then
+            return 1
         fi
+    fi
+    emacsclient -e '(kill-emacs)' >/dev/null 2>/dev/null
+    rm -rf "$XDG_CONFIG_HOME/emacs"
+    mkdir -p "$XDG_CONFIG_HOME/emacs"
+    tmp=$(mktemp /tmp/emacs-backup-XXXXXX.zip)
+    echo "Downloading latest emacs backup from $EMACS_BACKUP..."
+    if curl -fL "$EMACS_BACKUP" -o "$tmp"; then
+        unzip -q "$tmp" -d "$XDG_CONFIG_HOME/emacs"
+        rm -f "$tmp"
+    else
+        rm -f "$tmp"
     fi
     printf '(load "%s/config-emacs.el")\n' "$HERE" > \
            "$XDG_CONFIG_HOME/emacs/init.el"
@@ -67,7 +78,8 @@ nano_gui()      { tnw "$@"; }
 nano_existing() { gui "$@"; }
 nano_nw()       { client "$@"; }
 nano_prepare()  {
-    [ -e "$HOME/.nanorc" ] && return 0
+    [ -z "$FRESH" ] && [ -e "$HOME/.nanorc" ] && return 0
+    echo 'Writting nanorc...'
     cp -f "$HERE/config-nano.conf" "$HOME/.nanorc"
 }
 
@@ -90,6 +102,12 @@ mk_desktop() {
         echo 'Icon=emacs'
         echo 'Categories=Development;TextEditor;'
     } > "$XDG_DATA_HOME/applications/editor.desktop"
+}
+
+init_all() {
+     FRESH=1
+     nano_prepare
+     emacs_prepare
 }
 
 main() {
@@ -129,6 +147,7 @@ main() {
     prepare
     CMD="$1"
     case "$CMD" in
+        prepare-all)  init_all               ;;
         emacs-backup) emacs_backup           ;;
         d|daemon)     shift && daemon   "$@" ;;
         k|kill|die)            die           ;;
