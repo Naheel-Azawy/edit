@@ -1,0 +1,2 @@
+* edit
+Wrapper over emacs (or nano) with personal config.

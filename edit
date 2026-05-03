@@ -1,0 +1,151 @@
+#!/bin/sh
+
+# Tiny interface to emacs (or nano)
+
+#BIDI=1
+
+BINPATH=$(realpath "$0")
+HERE=$(dirname "$BINPATH")
+
+XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+
+EMACS_BACKUP=https://naheel.xyz/emacs/emacs-latest.zip
+
+LD_LIBRARY_PATH= # to fix miniconda issues
+export TERM='screen-256color'
+
+# EMACS ###############################################################
+
+emacs_daemon()   { emacsclient -e 0 >/dev/null || emacs --daemon "$@"; }
+emacs_die()      { exec emacsclient -e '(kill-emacs)'; }
+emacs_client()   { emacs_daemon; emacsclient "$@"; }
+emacs_gui()      { emacs_client -c "$@"; }
+emacs_existing() { emacs_client -n "$@"; }
+emacs_tnw()      { exec theterm "$BINPATH" emacs_nw "$@"; }
+emacs_nw()       {
+    tmux set automatic-rename off 2>/dev/null
+    if [ -n "$BIDI" ]; then
+        exec bicon.bin --reshape-only "$BINPATH" c -nw "$@" 2>/dev/null
+    else
+        emacs_client -nw "$@"
+    fi
+    tmux set automatic-rename on 2>/dev/null
+}
+
+emacs_backup() {
+    date=$(date +%Y%m%d)
+    there="$PWD"
+    (
+        cd "$XDG_CONFIG_HOME/emacs" || return 1
+        zip -r "$there/emacs-$date.zip" elpa lisp
+    )
+}
+
+emacs_prepare() {
+    [ -e "$XDG_CONFIG_HOME/emacs" ] || [ -e "$HOME/.emacs.d" ] && return 0
+    mkdir -p "$XDG_CONFIG_HOME/emacs"
+    if [ -z "$FRESH" ]; then
+        tmp=$(mktemp /tmp/emacs-backup-XXXXXX.zip)
+        echo "Downloading latest emacs backup from $EMACS_BACKUP..."
+        if curl -fL "$EMACS_BACKUP" -o "$tmp"; then
+            unzip -q "$tmp" -d "$XDG_CONFIG_HOME/emacs"
+            rm -f "$tmp"
+        else
+            rm -f "$tmp"
+        fi
+    fi
+    printf '(load "%s/config-emacs.el")\n' "$HERE" > \
+           "$XDG_CONFIG_HOME/emacs/init.el"
+}
+
+# NANO ################################################################
+
+nano_client()   { exec nano "$@"; }
+nano_tnw()      { exec theterm "$BINPATH" nw "$@"; }
+nano_gui()      { tnw "$@"; }
+nano_existing() { gui "$@"; }
+nano_nw()       { client "$@"; }
+nano_prepare()  {
+    [ -e "$HOME/.nanorc" ] && return 0
+    cp -f "$HERE/config-nano.conf" "$HOME/.nanorc"
+}
+
+#######################################################################
+
+mem() {
+    kb=$(sed -rn 's/MemTotal: +([0-9]+) kB/\1/p' /proc/meminfo)
+    echo $((kb / 1000000))
+}
+
+mk_desktop() {
+    [ -f "$XDG_DATA_HOME/applications/editor.desktop" ] && return
+    mkdir -p "$XDG_DATA_HOME/applications/"
+    {
+        echo '[Desktop Entry]'
+        echo 'Name=Editor'
+        echo 'Comment=Edit text'
+        echo 'MimeType=text/english;text/plain;text/x-makefile;text/x-c++hdr;text/x-c++src;text/x-chdr;text/x-csrc;text/x-java;text/x-moc;text/x-pascal;text/x-tcl;text/x-tex;application/x-shellscript;text/x-c;text/x-c++;'
+        echo 'Exec=edit g %F'
+        echo 'Icon=emacs'
+        echo 'Categories=Development;TextEditor;'
+    } > "$XDG_DATA_HOME/applications/editor.desktop"
+}
+
+main() {
+    force_nano=
+    FRESH=
+    while [ "$1" = --nano ] || [ "$1" = --fresh ]; do
+        case "$1" in
+            --nano)  force_nano=1 ;;
+            --fresh) FRESH=1      ;;
+        esac
+        shift
+    done
+
+    if [ -n "$force_nano" ] ||
+           ! command -v emacs >/dev/null ||
+           [ "$(mem)" -le 2 ]; then
+        daemon()   {                  :; }
+        die()      {                  :; }
+        client()   { nano_client   "$@"; }
+        tnw()      { nano_tnw      "$@"; }
+        gui()      { nano_gui      "$@"; }
+        existing() { nano_existing "$@"; }
+        nw()       { nano_nw       "$@"; }
+        prepare()  { nano_prepare      ; }
+    else
+        daemon()   { emacs_daemon   "$@"; }
+        die()      { emacs_die          ; }
+        client()   { emacs_client   "$@"; }
+        tnw()      { emacs_tnw      "$@"; }
+        gui()      { emacs_gui      "$@"; }
+        existing() { emacs_existing "$@"; }
+        nw()       { emacs_nw       "$@"; }
+        prepare()  { emacs_prepare      ; }
+    fi
+
+    mk_desktop
+    prepare
+    CMD="$1"
+    case "$CMD" in
+        emacs-backup) emacs_backup           ;;
+        d|daemon)     shift && daemon   "$@" ;;
+        k|kill|die)            die           ;;
+        c|client)     shift && client   "$@" ;;
+        e|existing)   shift && existing "$@" ;;
+        g|gui)        shift && gui      "$@" ;;
+        n|nw)         shift && nw       "$@" ;;
+        t|tnw)        shift && tnw      "$@" ;;
+        *)
+            if [ "$EMACS_VTERM_PATH" ]; then
+                existing "$@"
+            elif [ -t 0 ]; then
+                nw "$@"
+            else
+                gui "$@"
+            fi ;;
+    esac
+}
+
+main "$@"
