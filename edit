@@ -144,18 +144,17 @@ main() {
     fi
 
     mk_desktop
-    prepare
     CMD="$1"
     case "$CMD" in
-        prepare-all)  init_all               ;;
-        emacs-backup) emacs_backup           ;;
-        d|daemon)     shift && daemon   "$@" ;;
-        k|kill|die)            die           ;;
-        c|client)     shift && client   "$@" ;;
-        e|existing)   shift && existing "$@" ;;
-        g|gui)        shift && gui      "$@" ;;
-        n|nw)         shift && nw       "$@" ;;
-        t|tnw)        shift && tnw      "$@" ;;
+        prepare-all)  init_all                        ;;
+        emacs-backup) emacs_backup                    ;;
+        d|daemon)     prepare; shift && daemon   "$@" ;;
+        k|kill|die)                     die           ;;
+        c|client)     prepare; shift && client   "$@" ;;
+        e|existing)            shift && existing "$@" ;;
+        g|gui)        prepare; shift && gui      "$@" ;;
+        n|nw)         prepare; shift && nw       "$@" ;;
+        t|tnw)        prepare; shift && tnw      "$@" ;;
         *)
             if [ "$EMACS_VTERM_PATH" ]; then
                 existing "$@"

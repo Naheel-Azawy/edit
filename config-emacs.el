@@ -29,9 +29,15 @@
 ;; option for tiny installations
 (setq tiny (equal (getenv "TINY") "t"))
 
-;; --- CUSTOM VARS ----
+;; ---- CUSTOM VARS ----
 (setq custom-file (expand-file-name "custom.el" user-emacs-directory))
 (load custom-file 'noerror)
+
+;; ---- SET SHELL ----
+(let ((sh (or (executable-find "dash")
+              (executable-find "sh"))))
+  (setq shell-file-name sh)
+  (setq explicit-shell-file-name sh))
 
 ;; ---- MELPA and USE_PACKAGE ----
 (require 'package)
@@ -549,9 +555,9 @@ from: https://stackoverflow.com/a/998472/3825872"
 
 ;; ---- XCLIP ----
 (use-package xclip
+  :if (executable-find "xclip")
   :config
-  (when (eq 0 (shell-command "type xclip"))
-    (xclip-mode 1)))
+  (xclip-mode 1))
 
 ;; ---- BACKUP ----
 (setq backup-directory-alist `(("." . "~/.cache/emacs-saves")))
