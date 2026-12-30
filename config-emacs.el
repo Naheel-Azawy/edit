@@ -1,4 +1,4 @@
-;;; emacs-init.el --- Personal config file  -*- lexical-binding: t; -*-
+;;; config-emacs.el --- Personal config file  -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 
@@ -18,20 +18,68 @@
 ;; along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 ;; Author: Naheel Azawy
-;; Version: 1.0.0
+;; Version: 2.0.0
+;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: init
 ;; URL: https://github.com/Naheel-Azawy/naheel-dotfiles
 ;;
 ;; This file is not part of GNU Emacs.
+;;
+;; Environment variables:
+;;   TINY=t                 skip the heavy packages
+;;   FONT, FONT_SIZE_NUM    font for graphical frames
+;;   ORG_TODO               org agenda file
+;;   TERMINAL               terminal used by `run-program-term'
+
 ;;; Code:
+
+;; the `edit' wrapper needs this to interrupt a starting daemon
+(when (daemonp)
+  (message "edit-pid: %d" (emacs-pid)))
 
 ;; ---- TINY ----
 ;; option for tiny installations
-(setq tiny (equal (getenv "TINY") "t"))
+(defvar my/tiny (equal (getenv "TINY") "t")
+  "Non-nil means skip the heavy packages.")
+
+;; ---- PERFORMANCE ----
+;; No garbage collection while starting.  Afterwards collect rarely while
+;; working, and when idle, where the pause is not noticeable.
+(setq gc-cons-threshold most-positive-fixnum)
+(defun my/gc-setup ()
+  "Set the garbage collection settings for normal use."
+  (setq gc-cons-threshold (if my/tiny 16000000 100000000)))
+(add-hook 'emacs-startup-hook #'my/gc-setup 90)
+(run-with-idle-timer 10 t #'garbage-collect)
+
+(setq read-process-output-max (* 1024 1024))      ; faster language servers
+(setq redisplay-skip-fontification-on-input t)    ; typing before coloring
+(setq fast-but-imprecise-scrolling t)
+(setq auto-window-vscroll nil)
+(setq load-prefer-newer t)
+
+;; ---- WARNINGS ----
+;; Warnings go to the *Warnings* buffer without popping up a window.  Errors
+;; still pop up, except those of the compilers and the package installer:
+;; run `my/report-missing-packages' for the latter.
+(require 'warnings)
+(setq warning-minimum-level :error)
+(setq warning-suppress-types
+      '((bytecomp) (comp) (native-compiler) (package) (use-package)))
+(add-to-list 'warning-suppress-log-types '(files missing-lexbind-cookie))
+(setq native-comp-async-report-warnings-errors 'silent)
+(setq ad-redefinition-action 'accept)
+
+;; ---- QUIET ----
+(setq inhibit-startup-screen t)
+(advice-add 'display-startup-echo-area-message :override #'ignore)
+(setq server-client-instructions nil)
+(setq ring-bell-function #'ignore)
+(setq vc-follow-symlinks t)             ; do not ask about symlinked dotfiles
 
 ;; ---- CUSTOM VARS ----
 (setq custom-file (expand-file-name "custom.el" user-emacs-directory))
-(load custom-file 'noerror)
+(load custom-file 'noerror 'nomessage)
 
 ;; ---- SET SHELL ----
 (let ((sh (or (executable-find "dash")
@@ -42,116 +90,281 @@
 ;; ---- MELPA and USE_PACKAGE ----
 (require 'package)
 (add-to-list 'package-archives '("melpa" . "https://melpa.org/packages/") t)
-(package-initialize)
-(unless package-archive-contents
-  (package-refresh-contents))
-(unless (package-installed-p 'use-package)
-  (package-install 'use-package))
+;; Emacs already activates the packages before loading init.el
+(unless (bound-and-true-p package--activated)
+  (package-initialize))
+
+(require 'cl-lib)
+(defvar my/config-file (or load-file-name buffer-file-name)
+  "This file.")
+(defvar my/missing-packages nil
+  "Packages that could not be installed in this session.")
+(defvar my/package-refreshed nil
+  "Non-nil when the package lists were refreshed in this session.")
+(defvar my/package-failures 0
+  "Number of consecutive failures.  Give up on the network after a few.")
+
+(defun my/package-lists-old-p ()
+  "Non-nil if a package list was never downloaded, or not since a day."
+  (seq-some (lambda (archive)
+              (let ((time (file-attribute-modification-time
+                           (file-attributes
+                            (expand-file-name
+                             (concat "archives/" (car archive)
+                                     "/archive-contents")
+                             package-user-dir)))))
+                (or (null time)
+                    (time-less-p (time-add time 86400) nil))))
+            package-archives))
+
+;; The `edit' wrapper prints the lines that start with "edit: "
+(defvar my/package-total nil
+  "Number of packages to install in this session.")
+(defvar my/package-count 0
+  "Number of packages processed so far, out of `my/package-total'.")
+
+(defun my/packages-to-install ()
+  "List the packages declared in this file that are not installed."
+  (let (packages)
+    (cl-labels
+        ((walk (form)
+           (cond
+            ((not (proper-list-p form)) nil)
+            ((and my/tiny (equal (take 2 form) '(unless my/tiny))) nil)
+            ((eq (car form) 'use-package)
+             (let* ((ensure (plist-member (cddr form) :ensure))
+                    (package (if ensure (cadr ensure) (cadr form))))
+               (when (and package (not (package-installed-p package)))
+                 (push package packages))))
+            (t (mapc #'walk form)))))
+      (with-temp-buffer
+        (insert-file-contents my/config-file)
+        (condition-case nil
+            (while t (walk (read (current-buffer))))
+          (end-of-file nil))))
+    (delete-dups packages)))
+
+(defun my/package-install (package)
+  "Install PACKAGE if needed.  Return non-nil if it is available.
+Never signal an error, so Emacs starts normally without a network."
+  (or (package-installed-p package)
+      (condition-case err
+          (when (< my/package-failures 3)
+            ;; refresh once, and only when something has to be installed
+            (unless my/package-refreshed
+              (setq my/package-refreshed t)
+              (setq my/package-total (length (my/packages-to-install)))
+              (when (my/package-lists-old-p)
+                (message "edit: Downloading the package lists")
+                (package-refresh-contents))
+              (unless package-archive-contents
+                (package-read-all-archive-contents)))
+            (setq my/package-count (1+ my/package-count))
+            (when (assq package package-archive-contents)
+              (message "edit: [%d/%d] Installing %s"
+                       my/package-count my/package-total package)
+              (package-install package)
+              (setq my/package-failures 0)
+              (package-installed-p package)))
+        (error
+         (setq my/package-failures (1+ my/package-failures))
+         (message "edit: Could not install %s: %s"
+                  package (error-message-string err))
+         nil))))
+
+(defun my/use-package-ensure (name args _state &optional _no-refresh)
+  "Install what the `:ensure' ARGS of the package NAME ask for."
+  (dolist (arg args)
+    (let ((package (if (eq arg t) name (if (consp arg) (car arg) arg))))
+      (when package
+        (unless (my/package-install package)
+          (add-to-list 'my/missing-packages name))))))
+
+(defun my/report-missing-packages ()
+  "Show the packages that could not be installed."
+  (interactive)
+  (if my/missing-packages
+      (message "Missing packages, restart to retry: %s"
+               (mapconcat #'symbol-name (reverse my/missing-packages) " "))
+    (message "All packages are installed")))
+
+(unless (my/package-install 'use-package)
+  (error "Emacs 29.1 or newer is required"))
 (require 'use-package)
+(require 'use-package-ensure)
 (setq use-package-always-ensure t)
+(setq use-package-ensure-function #'my/use-package-ensure)
+;; Skip the whole declaration of a missing package.  Otherwise its keys and
+;; hooks would signal errors later.
+(add-to-list 'use-package-defaults
+             '(:when (lambda (name _args)
+                       `(not (memq ',name my/missing-packages)))
+                     t))
 
 ;; ---- SCRATCH ----
 (setq initial-major-mode 'fundamental-mode)
 (setq initial-scratch-message nil)
 
 ;; ---- KEYS ----
-(global-set-key (kbd "C-x <up>")    'windmove-up)
-(global-set-key (kbd "C-x <down>")  'windmove-down)
-(global-set-key (kbd "C-x <right>") 'windmove-right)
-(global-set-key (kbd "C-x <left>")  'windmove-left)
+(global-set-key (kbd "C-x <up>")    #'windmove-up)
+(global-set-key (kbd "C-x <down>")  #'windmove-down)
+(global-set-key (kbd "C-x <right>") #'windmove-right)
+(global-set-key (kbd "C-x <left>")  #'windmove-left)
 ;; because no one knows how to use emacs...
 (cua-mode 1)
 (setq cua-keep-region-after-copy t)
-(global-set-key (kbd "C-a") 'mark-whole-buffer)
-(with-eval-after-load 'org
-  (define-key org-mode-map "\C-a" 'mark-whole-buffer))
-(global-set-key (kbd "C-f") 'isearch-forward-regexp)
-(global-set-key (kbd "C-M-f") 'isearch-forward)
-(define-key isearch-mode-map "\C-f" 'isearch-repeat-forward)
-(define-key isearch-mode-map "\C-v" 'isearch-yank-pop)
-(global-set-key (kbd "C-s") 'save-buffer)
-(use-package undo-tree :config
-  (global-undo-tree-mode)
-  (setq undo-dir (concat user-emacs-directory "undo"))
-  (setq undo-tree-history-directory-alist '(("." . "~/.config/emacs/undo"))))
-(global-set-key (kbd "C-z") 'undo-tree-undo)
-(global-set-key (kbd "M-z") 'undo-tree-redo)
-(global-set-key (kbd "C-y") 'undo-tree-redo)
-(setq org-support-shift-select t)
-(global-set-key (kbd "C-q") 'save-buffers-kill-terminal)
-;; zoom
-(global-set-key (kbd "C-S-<prior>") 'text-scale-increase)
-(global-set-key (kbd "C-S-<next>")  'text-scale-decrease)
+(global-set-key (kbd "C-a") #'mark-whole-buffer)
+(global-set-key (kbd "C-f") #'isearch-forward-regexp)
+(global-set-key (kbd "C-M-f") #'isearch-forward)
+(define-key isearch-mode-map (kbd "C-f") #'isearch-repeat-forward)
+(define-key isearch-mode-map (kbd "C-v") #'isearch-yank-kill)
+(global-set-key (kbd "C-s") #'save-buffer)
+(global-set-key (kbd "C-q") #'save-buffers-kill-terminal)
 
-;; arabic
-(global-set-key (kbd "C-ئ") 'undo-tree-undo)
-(global-set-key (kbd "M-ئ") 'undo-tree-redo)
-(global-set-key (kbd "C-ش") 'mark-whole-buffer)
+;; Emacs 31 highlights the text that replaced a selection until the cursor
+;; leaves it, which looks like a mistake after a paste.  Hide only the
+;; highlight: M-v still repeats the replacement on the next match.
+(with-eval-after-load 'delsel
+  (when (facep 'delete-selection-replacement)
+    (face-spec-set 'delete-selection-replacement '((t))
+                   'face-defface-spec)))
+
+;; undo and redo, built-in unless undo-tree is available
+(defun my/bind-undo (undo redo)
+  "Bind the UNDO and REDO commands."
+  (dolist (key '("C-z" "C-ئ"))
+    (global-set-key (kbd key) undo))
+  (dolist (key '("M-z" "C-y" "M-ئ" "C-غ"))
+    (global-set-key (kbd key) redo)))
+(my/bind-undo #'undo-only #'undo-redo)
+(use-package undo-tree
+  :init
+  (let ((dir (expand-file-name "undo" user-emacs-directory)))
+    (make-directory dir t)
+    (setq undo-tree-history-directory-alist `(("." . ,dir))))
+  :config
+  (global-undo-tree-mode)
+  (my/bind-undo #'undo-tree-undo #'undo-tree-redo)
+  ;; no "Wrote ..." message after every save
+  (advice-add 'undo-tree-save-history :around
+              (lambda (fn &rest args)
+                (let ((inhibit-message t))
+                  (apply fn args)))))
+
+;; zoom
+(global-set-key (kbd "C-S-<prior>") #'text-scale-increase)
+(global-set-key (kbd "C-S-<next>")  #'text-scale-decrease)
+
+;; arabic, same physical keys as above (undo and redo are bound there)
+(global-set-key (kbd "C-ش") #'mark-whole-buffer)          ; a
+(global-set-key (kbd "C-ب") #'isearch-forward-regexp)     ; f
+(global-set-key (kbd "C-M-ب") #'isearch-forward)
+(define-key isearch-mode-map (kbd "C-ب") #'isearch-repeat-forward)
+(define-key isearch-mode-map (kbd "C-ر") #'isearch-yank-kill)
+(global-set-key (kbd "C-س") #'save-buffer)                ; s
+(global-set-key (kbd "C-ض") #'save-buffers-kill-terminal) ; q
+(global-set-key (kbd "C-ء") #'kill-region)                ; x
+(global-set-key (kbd "C-ؤ") #'kill-ring-save)             ; c
+(global-set-key (kbd "C-ر") #'yank)                       ; v
+
 (with-eval-after-load 'org
-  (define-key org-mode-map (kbd "C-ش") 'mark-whole-buffer))
-(global-set-key (kbd "C-ب") 'isearch-forward-regexp)
-(global-set-key (kbd "C-M-ب") 'isearch-forward)
-(define-key isearch-mode-map (kbd "C-ب") 'isearch-repeat-forward)
-(define-key isearch-mode-map (kbd "C-ر") 'isearch-yank-pop)
-(global-set-key (kbd "C-س") 'save-buffer)
-(global-set-key (kbd "C-ئ") 'undo-tree-undo)
-(global-set-key (kbd "M-ئ") 'undo-tree-redo)
-(global-set-key (kbd "C-غ") 'undo-tree-redo)
-(global-set-key (kbd "C-ض") 'save-buffers-kill-terminal)
-(global-set-key (kbd "C-ئ") 'kill-ring-save)
-(global-set-key (kbd "C-ء") 'kill-ring)
-(global-set-key (kbd "C-ر") 'yank)
+  (defvar org-mode-map)
+  (define-key org-mode-map (kbd "C-a") #'mark-whole-buffer)
+  (define-key org-mode-map (kbd "C-ش") #'mark-whole-buffer))
 
 ;; ---- VISUALS ----
 (menu-bar-mode -1)
-(tool-bar-mode -1)
-(scroll-bar-mode -1)
+;; these two do not exist in terminal-only builds
+(when (fboundp 'tool-bar-mode)   (tool-bar-mode -1))
+(when (fboundp 'scroll-bar-mode) (scroll-bar-mode -1))
 (show-paren-mode)
 (global-hl-line-mode 1)
 (xterm-mouse-mode)
-(global-set-key (kbd "<mouse-4>") 'scroll-down-line)
-(global-set-key (kbd "<mouse-5>") 'scroll-up-line)
+(global-set-key (kbd "<mouse-4>") #'scroll-down-line)
+(global-set-key (kbd "<mouse-5>") #'scroll-up-line)
 (setq-default tab-width 4)
-(setq-default show-trailing-whitespace 1)
+;; only where text is edited, not in menus, popups, and terminals
+(defun my/show-trailing-whitespace ()
+  "Show the trailing whitespace in this buffer."
+  (setq show-trailing-whitespace t))
+(dolist (hook '(prog-mode-hook text-mode-hook conf-mode-hook))
+  (add-hook hook #'my/show-trailing-whitespace))
 
 ;; ---- THEME ----
 (load-theme 'tsdh-dark t)
-(set-background-color "#000")
 (set-face-background 'hl-line "#111")
-(set-face-foreground 'highlight nil)
+(set-face-foreground 'highlight 'unspecified)
 (set-face-attribute 'region nil :background "#333")
-;; Set background and foreground for *all* frames (existing and new)
 (add-to-list 'default-frame-alist '(background-color . "black"))
-;; Also apply to current frame if Emacs is already running
-(set-face-attribute 'default nil :background "black")
 
-;; ---- REMOVE BG COLOR ----
-(defun on-frame-open (&optional frame)
-  "If the FRAME created in terminal don't load background color."
-  (if (display-graphic-p frame)
-      (set-face-background 'default "#000" frame)
-    (set-face-background 'default "unspecified-bg" frame)))
-(add-hook 'after-make-frame-functions 'on-frame-open)
+;; ---- FRAMES: BACKGROUND and FONT ----
+(defun my/frame-env (name &optional frame)
+  "Value of the environment variable NAME for FRAME, or nil if empty.
+Prefer the environment of the client over that of the daemon."
+  (let ((value (or (getenv name (or frame (selected-frame)))
+                   (getenv name))))
+    (and value (not (string-empty-p value)) value)))
+
+(defun my/setup-frame (&optional frame)
+  "Set the background and the font of FRAME.
+Terminals keep their own background."
+  (let ((frame (or frame (selected-frame))))
+    (if (not (display-graphic-p frame))
+        (set-face-background 'default "unspecified-bg" frame)
+      (set-face-background 'default "#000000" frame)
+      (let ((font (my/frame-env "FONT" frame))
+            (size (my/frame-env "FONT_SIZE_NUM" frame)))
+        (when font
+          (condition-case err
+              (dolist (face '(default mode-line))
+                (set-face-attribute face frame :font
+                                    (if size (concat font " " size) font)))
+            (error (message "Font not applied: %s"
+                            (error-message-string err)))))))))
+;; Once per frame.  Doing it on every window change is slow, and resets zoom.
+(add-hook 'after-make-frame-functions #'my/setup-frame)
+(unless (daemonp) (my/setup-frame))
+;;(set-fontset-font t 'arabic (font-spec :family "Kawkab Mono" :size 20))
 
 ;; ---- TITLE ----
 (setq-default frame-title-format '("%b - emacs"))
-(defun my-buffer-change-hook ()
-  "Set the title in terminals."
-  (unless (display-graphic-p)
-      (progn
-        ;; xterm
-        (send-string-to-terminal
-         (concat "\033]2; " (buffer-name) " - " invocation-name "\007"))
-        ;; tmux
-        (let ((cmd (concat "tmux rename-window '" (buffer-name) " - emacs' 2>/dev/null ||:")))
-          ;;(shell-command cmd nil)
-          (call-process-shell-command cmd nil 0)
-          ))))
-(add-hook 'window-configuration-change-hook 'my-buffer-change-hook)
+(defvar my/title-timer nil
+  "Pending call to `my/update-terminal-title'.")
+(defun my/schedule-terminal-title (&rest _)
+  "Update the title soon, once for a series of buffer changes."
+  (unless (memq my/title-timer timer-list)
+    (setq my/title-timer
+          (run-with-timer 0.1 nil #'my/update-terminal-title))))
+(defun my/update-terminal-title ()
+  "Set the title of the terminal and of the tmux window."
+  (let* ((frame (selected-frame))
+         (buffer (window-buffer (frame-selected-window frame))))
+    (when (and (tty-type frame)
+               (not (minibufferp buffer)))
+      (let ((title (concat (replace-regexp-in-string
+                            "[[:cntrl:]]" "?" (buffer-name buffer))
+                           " - emacs")))
+        (unless (equal title (frame-parameter frame 'my/title))
+          (set-frame-parameter frame 'my/title title)
+          ;; xterm
+          (send-string-to-terminal (concat "\033]2;" title "\007") frame)
+          ;; tmux.  Never go through a shell: the title contains a file name.
+          ;; tmux itself runs "#(command)" in names, hence the "##".
+          (let ((tmux (my/frame-env "TMUX" frame))
+                (pane (my/frame-env "TMUX_PANE" frame)))
+            (when (and tmux pane (executable-find "tmux"))
+              (let ((process-environment
+                     (cons (concat "TMUX=" tmux) process-environment))
+                    (default-directory temporary-file-directory))
+                (call-process "tmux" nil 0 nil "rename-window" "-t" pane "--"
+                              (string-replace "#" "##" title))))))))))
+(add-hook 'window-buffer-change-functions    #'my/schedule-terminal-title)
+(add-hook 'window-selection-change-functions #'my/schedule-terminal-title)
 
 ;; ---- MODELINE ----
-(set-face-background 'mode-line "#222222")
-(set-face-attribute 'mode-line nil :box `(:line-width 1 :color "#222222"))
+(set-face-attribute 'mode-line nil
+                    :background "#222222"
+                    :box '(:line-width 1 :color "#222222"))
 (setq-default mode-line-format
       `(
         " "
@@ -186,20 +399,10 @@ mouse-3: Toggle minor modes"
       scroll-margin 0)
 (pixel-scroll-precision-mode)
 
-;; ---- FONT ----
-(defun apply-font-now ()
-  "Apply the intended font."
-  (let ((font (concat (getenv "FONT") " " (getenv "FONT_SIZE_NUM"))))
-  ;;(let ((font "DejaVu Sans Mono 10"))
-    (set-face-attribute 'default   nil :font font)
-    (set-face-attribute 'mode-line nil :font font)))
-(apply-font-now)
-(add-hook 'window-configuration-change-hook 'apply-font-now)
-;;(set-fontset-font t 'arabic (font-spec :family "Kawkab Mono" :size 20))
-
 ;; ---- WINDOW SPLIT TOGGLE ----
 ;; https://stackoverflow.com/a/33456622/3825872
 (defun toggle-window-split ()
+  "Toggle between a horizontal and a vertical split of two windows."
   (interactive)
   (if (= (count-windows) 2)
       (let* ((this-win-buffer (window-buffer))
@@ -223,151 +426,167 @@ mouse-3: Toggle minor modes"
           (set-window-buffer (next-window) next-win-buffer)
           (select-window first-win)
           (if this-win-2nd (other-window 1))))))
-(global-set-key (kbd "C-x |") 'toggle-window-split)
+(global-set-key (kbd "C-x |") #'toggle-window-split)
 
 ;; ---- SPACES ----
 (setq-default indent-tabs-mode nil)
+(defvar c-basic-offset)
 (defun infer-indentation-style ()
-  "If our source file uses tabs, we use tabs, if spaces spaces,
-and if neither, we use the current 'indent-tabs-mode'
+  "Use tabs if the file uses tabs, and spaces if it uses spaces.
+If neither, keep the current `indent-tabs-mode'.
 https://www.emacswiki.org/emacs/NoTabs"
   (interactive)
   (let ((space-count (how-many "^  " (point-min) (point-max)))
         (tab-count (how-many "^\t" (point-min) (point-max))))
     (if (> space-count tab-count) (setq indent-tabs-mode nil))
-    (if (> tab-count space-count) (setq indent-tabs-mode 'only)))
-  (defvaralias 'c-basic-offset 'tab-width))
+    (if (> tab-count space-count) (setq indent-tabs-mode t)))
+  (setq-local c-basic-offset tab-width))
 
 (defun tabs-indentation-style ()
-  "Use tabs only"
+  "Use tabs only."
   (interactive)
-  (setq indent-tabs-mode 'only)
-  (defvaralias 'c-basic-offset 'tab-width))
+  (setq indent-tabs-mode t)
+  (setq-local c-basic-offset tab-width))
+
+;; ---- FILE COMMANDS ----
+(defun my/buffer-file ()
+  "File of the current buffer, or an explanation if there is none."
+  (or buffer-file-name
+      (user-error "This buffer is not visiting a file")))
 
 ;; ---- ROOT ----
 (defun sudo-reopen ()
   "Edit currently visited file as root."
   (interactive)
-  (find-file (concat "/sudo::" buffer-file-name)))
+  (find-file (concat "/sudo::" (my/buffer-file))))
 
 ;; ---- GIT ----
 (use-package git-gutter
+  :if (executable-find "git")
   :config (global-git-gutter-mode 1))
 
-(unless tiny
+(unless my/tiny
   ;; ---- LSP ----
-  (use-package lsp-mode)
-  (use-package lsp-ui)
-  (use-package lsp-java :after lsp)
-  (use-package lsp-dart)
-  (setq gc-cons-threshold 100000000)
-  (setq lsp-completion-provider :capf)
-  (setq lsp-idle-delay 0.500)
-  (setq lsp-log-io nil)
-  ;; (setq lsp-enable-links nil)
-  ;; (setq lsp-signature-render-documentation nil)
-  ;; (setq lsp-headerline-breadcrumb-enable nil)
-  ;; (setq lsp-ui-doc-enable nil)
-  ;; (setq lsp-completion-enable-additional-text-edit nil)
+  ;; Installed here and loaded by M-x lsp, which also loads lsp-ui, lsp-java,
+  ;; and lsp-dart when needed.
+  (use-package lsp-mode
+    :defer t
+    :init
+    (setq lsp-completion-provider :capf)
+    (setq lsp-idle-delay 0.500)
+    (setq lsp-log-io nil)
+    ;; (setq lsp-enable-links nil)
+    ;; (setq lsp-signature-render-documentation nil)
+    ;; (setq lsp-headerline-breadcrumb-enable nil)
+    ;; (setq lsp-ui-doc-enable nil)
+    ;; (setq lsp-completion-enable-additional-text-edit nil)
+    )
+  (use-package lsp-ui   :defer t)
+  (use-package lsp-java :defer t)
+  (use-package lsp-dart :defer t)
 
   ;; ---- WEB ----
   (use-package web-mode
     :mode "\\.html?\\'"
     :init
     (setq web-mode-engines-alist '(("django" . "\\.html\\'")))
-    (setq web-mode-ac-sources-alist
-          '(("css" . (ac-source-css-property))
-            ("html" . (ac-source-words-in-buffer ac-source-abbrev))))
     (setq web-mode-enable-auto-closing t)
     (setq web-mode-enable-auto-quoting t)
     (setq web-mode-enable-current-element-highlight t)
     (setq web-mode-enable-current-column-highlight t))
-  (use-package web-beautify)
+  (use-package web-beautify :defer t)
 
   ;; ---- OTHER LANGS ----
-  (use-package php-mode)
-  (use-package lua-mode)
-  (use-package basic-mode)
-  (use-package vala-mode)
-  (use-package dart-mode)
-  (use-package go-mode)
-  (use-package rust-mode)
-  (use-package zig-mode)
-  (use-package typescript-mode)
-  (use-package julia-mode)
-  (use-package kotlin-mode)
-  (use-package gnuplot-mode)
-  (use-package sparql-mode :mode "\\.rpg\\'")
+  ;; `:defer t' loads each of these when a matching file is opened
+  (use-package php-mode        :defer t)
+  (use-package lua-mode        :defer t)
+  (use-package basic-mode      :defer t)
+  (use-package vala-mode       :defer t)
+  (use-package dart-mode       :defer t)
+  (use-package go-mode         :defer t)
+  (use-package rust-mode       :defer t)
+  (use-package zig-mode        :defer t)
+  (use-package typescript-mode :defer t)
+  (use-package julia-mode      :defer t)
+  (use-package kotlin-mode     :defer t)
+  (use-package gnuplot-mode    :defer t)
+  (use-package sparql-mode     :mode ("\\.rpg\\'" "\\.rq\\'" "\\.sparql\\'"))
   ;; (use-package ttl-mode :mode "\\.ttl\\'")
-  (use-package protobuf-mode)
-  (use-package yaml-mode)
-  (use-package glsl-mode)
-  (use-package haxe-mode)
-  (use-package solidity-mode)
-  (use-package dockerfile-mode)
-  (use-package fish-mode)
-  (use-package elvish-mode)
-  (use-package xonsh-mode)
-  (use-package cmake-mode)
-  (use-package ein)
-  (use-package ess)
+  (use-package protobuf-mode   :defer t)
+  (use-package yaml-mode       :defer t)
+  (use-package glsl-mode       :defer t)
+  (use-package haxe-mode       :defer t)
+  (use-package solidity-mode   :defer t)
+  (use-package dockerfile-mode :defer t)
+  (use-package fish-mode       :defer t)
+  (use-package elvish-mode     :defer t)
+  (use-package xonsh-mode      :defer t)
+  (use-package cmake-mode      :defer t)
+  (use-package ein             :defer t)
+  (use-package ess             :defer t)
 
-  (use-package cc-mode
-    :init (setq-default c-basic-offset 4))
-
-  (add-hook 'c-mode-common-hook
-	        (lambda()
-	          (c-set-offset 'inextern-lang 0)))
+  (setq-default c-basic-offset 4)
+  (defun my/c-setup ()
+    "Do not indent inside extern \"C\" blocks."
+    (c-set-offset 'inextern-lang 0))
+  (add-hook 'c-mode-common-hook #'my/c-setup)
 
   (defun insert-c-header-guard ()
+    "Wrap the buffer in a header guard named after the file."
     (interactive)
-    (let ((loc (point))
-          (upper-name
-           (upcase (file-name-nondirectory (file-name-sans-extension buffer-file-name)))))
-      (goto-char (point-min))
-      (insert "#ifndef " upper-name "_H_\n")
-      (insert "#define " upper-name "_H_\n\n")
-      (goto-char (point-max))
-	  (insert "\n#endif // " upper-name "_H_\n")
-      (goto-char loc)))
+    (let ((upper-name
+           (replace-regexp-in-string
+            "[^A-Z0-9_]" "_"
+            (upcase (file-name-base (my/buffer-file))))))
+      (save-excursion
+        (goto-char (point-min))
+        (insert "#ifndef " upper-name "_H_\n")
+        (insert "#define " upper-name "_H_\n\n")
+        (goto-char (point-max))
+        (insert "\n#endif // " upper-name "_H_\n"))))
 
   (defun insert-c-if-cpp ()
+    "Wrap the buffer in an extern \"C\" block for C++."
     (interactive)
-    (let ((loc (point)))
+    (save-excursion
       (goto-char (point-min))
       (insert "#ifdef __cplusplus\nextern \"C\"\n{\n#endif\n\n")
       (goto-char (point-max))
-	  (insert "\n#ifdef __cplusplus\n}\n#endif\n")
-      (goto-char loc)))
+      (insert "\n#ifdef __cplusplus\n}\n#endif\n")))
 
-  (use-package clang-format)
+  (use-package clang-format :defer t)
 
   (use-package js2-mode
+    :defer t
     :custom-face
-    (js2-external-variable ((t (:foreground "brightblack")))))
+    (js2-external-variable ((t (:foreground "gray50")))))
 
   (use-package rjsx-mode
-    :mode
-    ("\\.js\\'"  . rjsx-mode)
-    ("\\.mjs\\'"  . rjsx-mode)
-    ("\\.jsx\\'" . rjsx-mode))
+    :mode ("\\.js\\'" "\\.mjs\\'" "\\.jsx\\'"))
 
   (use-package octave
+    :ensure nil
     :mode ("\\.m\\'" . octave-mode))
 
   (use-package python
-    :mode
-    ("\\.py\\'"  . python-mode)
-    ("\\.pyx\\'" . python-mode)
+    :ensure nil
+    :mode ("\\.pyx\\'" . python-mode)
+    :init
+    (setq python-indent-guess-indent-offset-verbose nil)
     :bind
-    ("M-<left>"  . python-indent-shift-left)
-    ("M-<right>" . python-indent-shift-right))
+    (:map python-mode-map
+          ("M-<left>"  . python-indent-shift-left)
+          ("M-<right>" . python-indent-shift-right)))
 
   ;; https://emacs.stackexchange.com/a/58341
-  (add-to-list 'display-buffer-alist '("*Async Shell Command*" display-buffer-no-window (nil)))
+  (add-to-list 'display-buffer-alist
+               '("\\`\\*Async Shell Command\\*" display-buffer-no-window
+                 (allow-no-window . t)))
   (defun scad-gui ()
+    "Open the current file in OpenSCAD."
     (interactive)
-    (async-shell-command (concat "openscad " (buffer-file-name))))
+    (async-shell-command
+     (concat "openscad " (shell-quote-argument (my/buffer-file)))))
   ;; (use-package scad-mode) ;; :bind ("C-x C-e" . scad-gui))
   ;; (use-package scad-preview
   ;;   :custom
@@ -376,19 +595,16 @@ https://www.emacswiki.org/emacs/NoTabs"
   ;;   (scad-preview-window-size 80)) ;; TODO: fix
 
   ;; ---- ARDUINO ----
-  (add-to-list 'auto-mode-alist
-               '("\\.ino\\'" .
-                 (lambda ()
-                   (c++-mode)
-                   (flycheck-mode -1))))
+  (defun my/arduino-mode ()
+    "C++ without flycheck, which does not know the Arduino headers."
+    (c++-mode)
+    (when (fboundp 'flycheck-mode)
+      (flycheck-mode -1)))
+  (add-to-list 'auto-mode-alist '("\\.ino\\'" . my/arduino-mode))
 
-  ;; ---- SVG ----
-  (add-to-list 'auto-mode-alist
-               '("\\.svg\\'" . (xml-mode)))
-
-  ;; ---- XSD ----
-  (add-to-list 'auto-mode-alist
-               '("\\.xsd\\'" . (xml-mode)))
+  ;; ---- SVG and XSD ----
+  (add-to-list 'auto-mode-alist '("\\.svg\\'" . xml-mode))
+  (add-to-list 'auto-mode-alist '("\\.xsd\\'" . xml-mode))
 
   ;; ---- PLATFORMIO ----
   ;; (use-package ccls)
@@ -405,7 +621,7 @@ https://www.emacswiki.org/emacs/NoTabs"
   ;; --- MORE SYNTAX HIGHLIGHT ----
   (dolist (mode-iter
            '(c-mode c++-mode java-mode
-                    javascript-mode js2-mode rjsx-mode
+                    js-mode js2-mode rjsx-mode
                     octave-mode python-mode scad-mode glsl-mode
                     rust-mode go-mode vala-mode vlang-mode))
     (font-lock-add-keywords
@@ -419,45 +635,49 @@ https://www.emacswiki.org/emacs/NoTabs"
 
        ;; functions
        ;; ("\\([_a-zA-Z][_a-zA-Z0-9]*\\)[\t\s]*(" 1 font-lock-function-name-face)
-       )))
-  )
+       ))))
 
 ;; ---- RUN ----
 (defun run-program ()
   "Execute a source file."
   (interactive)
-  (defvar cmd)
-  (setq cmd (concat "rn " (buffer-file-name)))
-  (shell-command cmd))
-(global-set-key [C-f5] 'run-program)
+  (shell-command (concat "rn " (shell-quote-argument (my/buffer-file)))))
+(global-set-key [C-f5] #'run-program)
 (defun run-program-term ()
   "Execute a source file in a new terminal."
   (interactive)
-  (defvar cmd)
-  (setq cmd (concat "$TERMINAL -e \"rn '" (buffer-file-name)
-                    "'; echo press return to exit; read foo\" "
-                    ">/dev/null 2>/dev/null &"))
-  (shell-command cmd))
-(global-set-key [C-f6] 'run-program-term)
+  (let ((terminal (or (my/frame-env "TERMINAL")
+                      (user-error "The variable TERMINAL is not set")))
+        (cmd (concat "rn " (shell-quote-argument (my/buffer-file))
+                     "; echo press return to exit; read foo")))
+    ;; TERMINAL may contain arguments, so it is not quoted
+    (call-process-shell-command
+     (concat terminal " -e " (shell-quote-argument cmd)) nil 0)))
+(global-set-key [C-f6] #'run-program-term)
 
 ;; ---- TOYS ----
 (use-package iedit :bind ("C-x e" . iedit-mode))
 (use-package anzu :config (global-anzu-mode +1))
-(use-package adaptive-wrap)
-(use-package so-long)
+(use-package adaptive-wrap :defer t)
 (global-so-long-mode 1)
 (put 'upcase-region 'disabled nil)
 (put 'downcase-region 'disabled nil)
-(use-package titlecase)
-(unless tiny
-  (use-package flycheck :init (global-flycheck-mode))
-  (use-package rainbow-mode)
+(use-package titlecase :defer t)
+(unless my/tiny
+  (use-package flycheck
+    :init
+    (setq flycheck-emacs-lisp-load-path 'inherit)
+    :config
+    (global-flycheck-mode))
+  (use-package rainbow-mode :defer t)
   (use-package dumb-jump
-    :bind
-    ("C-j" . xref-find-definitions)
-    ("M-j" . xref-go-back))
-  (add-hook 'xref-backend-functions #'dumb-jump-xref-activate)
+    :defer t
+    :init
+    (add-hook 'xref-backend-functions #'dumb-jump-xref-activate)
+    (global-set-key (kbd "C-j") #'xref-find-definitions)
+    (global-set-key (kbd "M-j") #'xref-go-back))
   (use-package writeroom-mode
+    :defer t
     :custom
     (writeroom-fullscreen-effect 'maximized)
     (writeroom-width 0.6)
@@ -465,9 +685,9 @@ https://www.emacswiki.org/emacs/NoTabs"
     (writeroom-extra-line-spacing nil)
     (writeroom-fringes-outside-margins nil))
   (use-package which-key :config (which-key-mode))
-  (use-package visual-regexp)
-  (use-package visual-regexp-steroids)
-  (use-package academic-phrases))
+  (use-package visual-regexp :defer t)
+  (use-package visual-regexp-steroids :defer t)
+  (use-package academic-phrases :defer t))
 
 (defun now ()
   "Insert string for today's date and time."
@@ -481,15 +701,20 @@ https://www.emacswiki.org/emacs/NoTabs"
 
 ;; ---- MULTIPLE CURSERS ----
 (use-package multiple-cursors
-  :init (require 'multiple-cursors)
   :bind ("C-]" . mc/mark-next-like-this)
   :custom-face
   (mc/cursor-face ((t (:background "black" :foreground "white")))))
 
 ;; ---- ORIGAMI ----
 (use-package origami
-  :init (global-origami-mode)
-  :bind ("C-c SPC" . origami-recursively-toggle-node))
+  :init
+  ;; origami needs the old `cl' library.  Load it here to hide the
+  ;; "Package cl is deprecated" message.
+  (let ((inhibit-message t))
+    (require 'cl nil t))
+  :config (global-origami-mode)
+  :bind ("C-c SPC" . origami-recursively-toggle-node)
+  :demand t)
 
 ;; ---- DOS EOL ----
 (defun remove-dos-eol ()
@@ -499,68 +724,61 @@ https://www.emacswiki.org/emacs/NoTabs"
   (aset buffer-display-table ?\^M []))
 
 ;; ---- ANSI COLORS ----
-;; https://stackoverflow.com/a/76014429/3825872
-(require 'ansi-color)
-(defun ansi-color-after-scroll (window start)
-  "Used by ansi-color-mode minor mode."
-  (ansi-color-apply-on-region start (window-end window t) t))
+;; Originally based on https://stackoverflow.com/a/76014429/3825872
+(defvar ansi-color-context-region)
+(defun my/ansi-color-region (beg end)
+  "Color the ANSI codes between BEG and END without changing the text."
+  (require 'ansi-color)
+  (remove-overlays beg end 'my/ansi t)
+  (let ((old (overlays-in beg end))
+        (ansi-color-context-region nil))
+    (ansi-color-apply-on-region beg end t)
+    ;; mark the new overlays, to replace them when the text changes
+    (dolist (ov (overlays-in beg end))
+      (unless (memq ov old)
+        (overlay-put ov 'my/ansi t)
+        (overlay-put ov 'evaporate t)))))
 (define-minor-mode ansi-color-mode
-  "A very primitive minor mode to view log files containing ANSI color codes."
+  "A very primitive minor mode to view log files containing ANSI color codes.
+Only the visible parts are processed, and only once."
   :global nil
   :lighter ""
   (if ansi-color-mode
-      (progn
-        (ansi-color-apply-on-region (window-start) (window-end) t)
-        (add-hook 'window-scroll-functions 'ansi-color-after-scroll 80 t))
-    (remove-hook 'window-scroll-functions 'ansi-color-after-scroll t)))
+      (jit-lock-register #'my/ansi-color-region)
+    (jit-lock-unregister #'my/ansi-color-region)
+    (remove-overlays nil nil 'my/ansi t)))
 (add-to-list 'auto-mode-alist '("\\.log\\'" . ansi-color-mode))
 
 ;; ---- DUPLICATE LINE ----
-(defun duplicate-line (arg)
-  "Duplicate current line ARG times, leaving point in lower line.
-from: https://stackoverflow.com/a/998472/3825872"
+;; not named `duplicate-line', which is built-in since Emacs 29
+(defun my/duplicate-line (arg)
+  "Duplicate current line ARG times, leaving point in lower line."
   (interactive "*p")
-
-  ;; save the point for undo
-  (setq buffer-undo-list (cons (point) buffer-undo-list))
-
-  ;; local variables for start and end of line
-  (let ((bol (save-excursion (beginning-of-line) (point)))
-        eol)
-    (save-excursion
-
-      ;; don't use forward-line for this, because you would have
-      ;; to check whether you are at the end of the buffer
-      (end-of-line)
-      (setq eol (point))
-
-      ;; store the line and disable the recording of undo information
-      (let ((line (buffer-substring bol eol))
-            (buffer-undo-list t)
-            (count arg))
-        ;; insert the line arg times
-        (while (> count 0)
-          (newline)         ;; because there is no newline in 'line'
-          (insert line)
-          (setq count (1- count)))
-        )
-
-      ;; create the undo information
-      (setq buffer-undo-list (cons (cons eol (point)) buffer-undo-list)))
-    ) ; end-of-let
-
-  ;; put the point in the lowest line and return
-  (next-line arg))
-(global-set-key (kbd "C-c d") 'duplicate-line)
+  (let ((column (current-column))
+        (line (buffer-substring (line-beginning-position)
+                                (line-end-position))))
+    (end-of-line)
+    (dotimes (_ arg)
+      (insert "\n" line))
+    (move-to-column column)))
+(global-set-key (kbd "C-c d") #'my/duplicate-line)
 
 ;; ---- XCLIP ----
+;; without a display the clipboard programs only fail
 (use-package xclip
-  :if (executable-find "xclip")
+  :if (or (and (getenv "WAYLAND_DISPLAY") (executable-find "wl-copy"))
+          (and (getenv "DISPLAY") (or (executable-find "xclip")
+                                      (executable-find "xsel"))))
   :config
   (xclip-mode 1))
 
 ;; ---- BACKUP ----
-(setq backup-directory-alist `(("." . "~/.cache/emacs-saves")))
+;; backups (file~) and auto-saves (#file#) out of the way
+(let ((dir (expand-file-name "~/.cache/emacs-saves/")))
+  (with-file-modes #o700
+    (make-directory (concat dir "auto/") t))
+  (setq backup-directory-alist `(("." . ,dir)))
+  (setq auto-save-file-name-transforms `((".*" ,(concat dir "auto/") t))))
 
 ;; ---- FIX MINIBUFFER ----
 (defun stop-using-minibuffer ()
@@ -568,7 +786,7 @@ from: https://stackoverflow.com/a/998472/3825872"
 https://trey-jackson.blogspot.com/2010/04/emacs-tip-36-abort-minibuffer-when.html"
   (when (and (>= (recursion-depth) 1) (active-minibuffer-window))
     (abort-recursive-edit)))
-(add-hook 'mouse-leave-buffer-hook 'stop-using-minibuffer)
+(add-hook 'mouse-leave-buffer-hook #'stop-using-minibuffer)
 
 ;; ---- COMPANY ----
 (use-package company
@@ -576,56 +794,87 @@ https://trey-jackson.blogspot.com/2010/04/emacs-tip-36-abort-minibuffer-when.htm
 
 ;; ---- HELM ----
 (use-package helm
+  :demand t
   :config (helm-mode 1)
   :bind
   ("M-x"     . helm-M-x)
   ("C-x r b" . helm-filtered-bookmarks)
   ("C-x C-f" . helm-find-files))
 
-;; ---- HELM FLYSPELL ----
-(unless tiny
+;; ---- SPELLING ----
+(defun my/flyspell-maybe ()
+  "Enable `flyspell-mode' if a spell checker is installed."
+  (when (seq-some #'executable-find '("aspell" "hunspell" "ispell" "enchant-2"))
+    (flyspell-mode 1)))
+(setq flyspell-issue-message-flag nil)  ; much faster on whole buffers
+(unless my/tiny
   (use-package flyspell-correct-helm
     :bind ("C-\\" . flyspell-correct-wrapper)))
 
+;; ---- WRAPPING ----
+(defun my/wrap-lines ()
+  "Wrap long lines at words, aligned with the start of the line."
+  (setq-local truncate-lines nil)
+  (setq-local word-wrap t)
+  (when (fboundp 'adaptive-wrap-prefix-mode)
+    (adaptive-wrap-prefix-mode 1)))
+
 ;; ---- CALFW ----
-(unless tiny
-  (use-package calfw)
-  (use-package calfw-org
-    :after calfw
+(unless my/tiny
+  ;; Version 2.0 renamed everything from cfw:* to calfw-*.
+  ;; Set both to support both.
+  (use-package calfw
+    :defer t
     :init
-    (require 'calfw-org)
-    (setq cfw:fchar-junction ?╋
-          cfw:fchar-vertical-line ?┃
-          cfw:fchar-horizontal-line ?━
-          cfw:fchar-left-junction ?┣
-          cfw:fchar-right-junction ?┫
-          cfw:fchar-top-junction ?┯
-          cfw:fchar-top-left-corner ?┏
-          cfw:fchar-top-right-corner ?┓)
-    :custom-face
-    (cfw:face-title ((t (:foreground "#f0dfaf" :weight bold :height 2.0 :inherit variable-pitch))))
-    (cfw:face-header ((t (:foreground "#ffffff" :weight bold))))
-    (cfw:face-sunday ((t :foreground "#ffffff" :weight bold)))
-    (cfw:face-saturday ((t :foreground "#ffffff" :weight bold)))
-    (cfw:face-holiday ((t :background "grey10" :foreground "#ffffff" :weight bold)))
-    (cfw:face-grid ((t :foreground "DarkGrey")))
-    (cfw:face-default-content ((t :foreground "#ffffff")))
-    (cfw:face-periods ((t :foreground "cyan")))
-    (cfw:face-day-title ((t :background "grey10")))
-    (cfw:face-default-day ((t :weight bold :inherit cfw:face-day-title)))
-    (cfw:face-annotation ((t :foreground "#ffffff" :inherit cfw:face-day-title)))
-    (cfw:face-disable ((t :foreground "DarkGray" :inherit cfw:face-day-title)))
-    (cfw:face-today-title ((t :background "#5f5f87" :weight bold)))
-    (cfw:face-today ((t :background: "grey10" :weight bold)))
-    (cfw:face-select ((t :background "#2f2f2f")))
-    (cfw:face-toolbar ((t :foreground "#000000" :background "#000000")))
-    (cfw:face-toolbar-button-off ((t :foreground "#555555" :weight bold)))
-    (cfw:face-toolbar-button-on ((t :foreground "#ffffff" :weight bold)))))
+    (pcase-dolist (`(,name . ,char)
+                   '((junction         . ?╋)
+                     (vertical-line    . ?┃)
+                     (horizontal-line  . ?━)
+                     (left-junction    . ?┣)
+                     (right-junction   . ?┫)
+                     (top-junction     . ?┯)
+                     (top-left-corner  . ?┏)
+                     (top-right-corner . ?┓)))
+      (set (intern (format "calfw-fchar-%s" name)) char)
+      (set (intern (format "cfw:fchar-%s" name)) char))
+    :config
+    (dolist (prefix '("calfw-" "cfw:"))
+      (let ((day-title (intern (concat prefix "face-day-title")))
+            (new (equal prefix "calfw-")))
+        (pcase-dolist
+            (`(,name . ,attributes)
+             `((title        :foreground "#f0dfaf" :weight bold :height 2.0
+                             :inherit variable-pitch)
+               (header       :foreground "#ffffff" :weight bold)
+               (sunday       :foreground "#ffffff" :weight bold)
+               (saturday     :foreground "#ffffff" :weight bold)
+               (holiday      :foreground "#ffffff" :weight bold
+                             :background "grey10")
+               (grid         :foreground "DarkGrey")
+               (default-content :foreground "#ffffff")
+               (periods      :foreground "cyan")
+               (day-title    :background "grey10")
+               (default-day  :weight bold :inherit ,day-title)
+               (annotation   :foreground "#ffffff" :inherit ,day-title)
+               (disable      :foreground "DarkGray" :inherit ,day-title)
+               (today-title  :background "#5f5f87" :weight bold)
+               (today        :background "grey10" :weight bold)
+               (select       :background "#2f2f2f")
+               (toolbar      :foreground "#000000" :background "#000000")
+               (toolbar-button-off :foreground "#555555" :weight bold)
+               (toolbar-button-on  :foreground "#ffffff" :weight bold)))
+          (let ((face (intern (if new
+                                  (format "calfw-%s-face" name)
+                                (format "cfw:face-%s" name)))))
+            (when (facep face)
+              (face-spec-set face `((t ,@attributes)))))))))
+  (use-package calfw-org :defer t))
 
 ;; ---- LATEX ----
-(unless tiny
+(unless my/tiny
   (use-package tex
     :ensure auctex
+    :defer t
 
     :init
     (setq
@@ -633,11 +882,11 @@ https://trey-jackson.blogspot.com/2010/04/emacs-tip-36-abort-minibuffer-when.htm
      reftex-plug-into-AUCTeX t)
 
     :hook
-    (LaTeX-mode . toggle-word-wrap)
-    (LaTeX-mode . adaptive-wrap-prefix-mode)
-    (LaTeX-mode . flyspell-mode)
+    (LaTeX-mode . my/wrap-lines)
+    (LaTeX-mode . my/flyspell-maybe)
     (LaTeX-mode . LaTeX-math-mode)
     (LaTeX-mode . turn-on-reftex)
+    (LaTeX-mode . outline-minor-mode)
 
     :custom
     (TeX-PDF-mode t)
@@ -652,11 +901,15 @@ https://trey-jackson.blogspot.com/2010/04/emacs-tip-36-abort-minibuffer-when.htm
        ("View" "%V" TeX-run-discard-or-function t t :help "Run Viewer")))))
 
 ;; ---- ORG ----
-(unless tiny
+(setq org-support-shift-select t)
+(unless my/tiny
   (use-package org
+    :ensure nil
+    :defer t
     :init
     (setq
-     org-agenda-files (list (getenv "ORG_TODO"))
+     org-agenda-files (when-let* ((todo (my/frame-env "ORG_TODO")))
+                        (list todo))
      org-log-done 'time
      org-image-actual-width 500
      org-export-in-background nil
@@ -666,123 +919,123 @@ https://trey-jackson.blogspot.com/2010/04/emacs-tip-36-abort-minibuffer-when.htm
      org-highlight-latex-and-related '(native)
 
      org-preview-latex-default-process 'dvipng
-     org-format-latex-options (plist-put org-format-latex-options :scale 1.7)
 
      org-todo-keywords '((sequence "TODO" "PROG" "|" "DONE" "CNCL"))
      org-todo-keyword-faces '(("PROG" . "yellow") ("CNCL" . "blue")))
 
     :hook
-    (org-mode . toggle-truncate-lines)
-    (org-mode . toggle-word-wrap)
-    (org-mode . adaptive-wrap-prefix-mode)
-    (org-mode . flyspell-mode)
+    (org-mode . my/wrap-lines)
+    (org-mode . my/flyspell-maybe)
     ;;(org-mode . org-toggle-pretty-entities)
 
     :config
+    (setq org-format-latex-options
+          (plist-put org-format-latex-options :scale 1.7))
+
     ;; -- BABEL LANGS --
+    ;; skip a language if this version of org does not have it
     (org-babel-do-load-languages
      'org-babel-load-languages
-     '((C          . t)
-       (python     . t)
-       (js         . t)
-       (R          . t)
-       (octave     . t)
-       (emacs-lisp . t)
-       (java       . t)
-       (latex      . t)
-       (awk        . t)
-       (sed        . t)
-       (gnuplot    . t)
-       (perl       . t)
-       (ditaa      . t)
-       (sql        . t)
-       (sqlite     . t)
-       (shell      . t)))
-    (defun my-org-confirm-babel-evaluate (lang body)
+     (mapcan (lambda (lang)
+               (when (locate-library (format "ob-%s" lang))
+                 (list (cons lang t))))
+             '(C python js R octave emacs-lisp java latex awk sed
+                 gnuplot perl ditaa sql sqlite shell)))
+    (defun my-org-confirm-babel-evaluate (lang _body)
+      "Ask before running a block unless LANG is SQL."
       (not (member lang '("sql" "sqlite"))))
-    (setq org-confirm-babel-evaluate 'my-org-confirm-babel-evaluate)
+    (setq org-confirm-babel-evaluate #'my-org-confirm-babel-evaluate)
 
     ;; -- RUNNERS --
-    (delete '("\\.pdf\\'" . default) org-file-apps)
+    (dolist (ext '("\\.pdf\\'" "\\.html\\'" "\\.x?html?\\'"))
+      (setq org-file-apps (assoc-delete-all ext org-file-apps)))
     (add-to-list 'org-file-apps '("\\.pdf\\'" . "xdg-open %s"))
-    (delete '("\\.html\\'" . default) org-file-apps)
-    (add-to-list 'org-file-apps '("\\.html\\'" . "xdg-open %s"))
+    (add-to-list 'org-file-apps '("\\.x?html?\\'" . "xdg-open %s"))
 
     ;; -- TEMPO --
     (require 'org-tempo))
 
-  (use-package org-ref)
-  (require 'ox-beamer)
-  (use-package ox-reveal)
-  (use-package ox-pandoc :init
-    (setq
-     org-reveal-root "https://cdn.jsdelivr.net/npm/reveal.js"
-     org-reveal-mathjax t))
-  (use-package org-download :config (require 'org-download))
+  (use-package org-ref :after org)
+  (use-package org-download :after org)
 
-  (with-eval-after-load 'ox-latex
-    (customize-set-value 'org-latex-hyperref-template "
+  ;; exporters, loaded with the export menu
+  (use-package ox-beamer :ensure nil :after ox)
+  (use-package ox-reveal
+    :after ox
+    :init
+    (setq org-reveal-root "https://cdn.jsdelivr.net/npm/reveal.js"
+          org-reveal-mathjax t))
+  (use-package ox-pandoc
+    :if (executable-find "pandoc")
+    :after ox))
+
+(defvar org-latex-hyperref-template)
+(defvar org-latex-classes)
+(with-eval-after-load 'ox-latex
+  (setq org-latex-hyperref-template "
 \\hypersetup{\n pdfauthor={%a},\n pdftitle={%t},
  pdfsubject={%d},\n pdfcreator={%c}, \n pdflang={%L},
  hidelinks=true,\n draft=false\n}\n")
 
-    (add-to-list 'org-latex-classes
-                 '("IEEEtran"
-                   "\\documentclass{IEEEtran}"
-                   ("\\section{%s}" . "\\section*{%s}")
-                   ("\\subsection{%s}" . "\\subsection*{%s}")
-                   ("\\subsubsection{%s}" . "\\subsubsection*{%s}")
-                   ("\\paragraph{%s}" . "\\paragraph*{%s}")
-                   ("\\subparagraph{%s}" . "\\subparagraph*{%s}")))
+  (add-to-list 'org-latex-classes
+               '("IEEEtran"
+                 "\\documentclass{IEEEtran}"
+                 ("\\section{%s}" . "\\section*{%s}")
+                 ("\\subsection{%s}" . "\\subsection*{%s}")
+                 ("\\subsubsection{%s}" . "\\subsubsection*{%s}")
+                 ("\\paragraph{%s}" . "\\paragraph*{%s}")
+                 ("\\subparagraph{%s}" . "\\subparagraph*{%s}")))
 
-    (add-to-list 'org-latex-classes
-                 '("article"
-                   "\\documentclass{article}
+  (add-to-list 'org-latex-classes
+               '("article"
+                 "\\documentclass{article}
 \\usepackage{geometry}
 \\geometry{a4paper, margin=1in}"
-                   ("\\section{%s}" . "\\section*{%s}")
-                   ("\\subsection{%s}" . "\\subsection*{%s}")
-                   ("\\subsubsection{%s}" . "\\subsubsection*{%s}")
-                   ("\\paragraph{%s}" . "\\paragraph*{%s}")
-                   ("\\subparagraph{%s}" . "\\subparagraph*{%s}")))
+                 ("\\section{%s}" . "\\section*{%s}")
+                 ("\\subsection{%s}" . "\\subsection*{%s}")
+                 ("\\subsubsection{%s}" . "\\subsubsection*{%s}")
+                 ("\\paragraph{%s}" . "\\paragraph*{%s}")
+                 ("\\subparagraph{%s}" . "\\subparagraph*{%s}")))
 
-    (add-to-list 'org-latex-classes
-                 '("usual"
-                   "\\documentclass{article}
+  (add-to-list 'org-latex-classes
+               '("usual"
+                 "\\documentclass{article}
 \\usepackage[backend=biber,sorting=none,style=ieee]{biblatex}
 \\usepackage{geometry}
 \\geometry{a4paper, margin=1in}
 \\setlength{\\parindent}{0pt}"
-                   ("\\section{%s}" . "\\section*{%s}")
-                   ("\\subsection{%s}" . "\\subsection*{%s}")
-                   ("\\subsubsection{%s}" . "\\subsubsection*{%s}")
-                   ("\\paragraph{%s}" . "\\paragraph*{%s}")
-                   ("\\subparagraph{%s}" . "\\subparagraph*{%s}")))
+                 ("\\section{%s}" . "\\section*{%s}")
+                 ("\\subsection{%s}" . "\\subsection*{%s}")
+                 ("\\subsubsection{%s}" . "\\subsubsection*{%s}")
+                 ("\\paragraph{%s}" . "\\paragraph*{%s}")
+                 ("\\subparagraph{%s}" . "\\subparagraph*{%s}")))
 
-    (add-to-list 'org-latex-classes
-                 '("ieee"
-                   "\\documentclass{IEEEtran}
+  (add-to-list 'org-latex-classes
+               '("ieee"
+                 "\\documentclass{IEEEtran}
 \\usepackage[backend=biber,sorting=none,style=ieee]{biblatex}
 \\usepackage{geometry}
 \\geometry{a4paper, margin=1in}"
-                   ("\\section{%s}" . "\\section*{%s}")
-                   ("\\subsection{%s}" . "\\subsection*{%s}")
-                   ("\\subsubsection{%s}" . "\\subsubsection*{%s}")
-                   ("\\paragraph{%s}" . "\\paragraph*{%s}")
-                   ("\\subparagraph{%s}" . "\\subparagraph*{%s}")))
+                 ("\\section{%s}" . "\\section*{%s}")
+                 ("\\subsection{%s}" . "\\subsection*{%s}")
+                 ("\\subsubsection{%s}" . "\\subsubsection*{%s}")
+                 ("\\paragraph{%s}" . "\\paragraph*{%s}")
+                 ("\\subparagraph{%s}" . "\\subparagraph*{%s}")))
 
-    (add-to-list 'org-latex-classes
-                 '("qutad"
-                   "\\documentclass{qutad}"
-                   ("\\chapter{%s}" . "\\chapter*{%s}")
-                   ("\\section{%s}" . "\\section*{%s}")
-                   ("\\subsection{%s}" . "\\subsection*{%s}")
-                   ("\\subsubsection{%s}" . "\\subsubsection*{%s}")
-                   ("\\paragraph{%s}" . "\\paragraph*{%s}")))))
+  (add-to-list 'org-latex-classes
+               '("qutad"
+                 "\\documentclass{qutad}"
+                 ("\\chapter{%s}" . "\\chapter*{%s}")
+                 ("\\section{%s}" . "\\section*{%s}")
+                 ("\\subsection{%s}" . "\\subsection*{%s}")
+                 ("\\subsubsection{%s}" . "\\subsubsection*{%s}")
+                 ("\\paragraph{%s}" . "\\paragraph*{%s}"))))
 
 ;; ---- OUTLINE ----
-(unless tiny
+(unless my/tiny
   (use-package outline
+    :ensure nil
+    :defer t
     :config
     (defun outline-body-p ()
       (save-excursion
@@ -813,86 +1066,88 @@ https://trey-jackson.blogspot.com/2010/04/emacs-tip-36-abort-minibuffer-when.htm
         (not (outline-invisible-p))))
 
     (defun outline-hide-more ()
+      "Hide the body of this heading, then its subtree."
       (interactive)
       (when (outline-on-heading-p)
         (cond ((and (outline-body-p)
                     (outline-body-visible-p))
-               (hide-entry)
-               (hide-leaves))
+               (outline-hide-entry)
+               (outline-hide-leaves))
               (t
-               (hide-subtree)))))
+               (outline-hide-subtree)))))
 
     (defun outline-show-more ()
+      "Show one more level under this heading."
       (interactive)
       (when (outline-on-heading-p)
         (cond ((and (outline-subheadings-p)
                     (not (outline-subheadings-visible-p)))
-               (show-children))
+               (outline-show-children))
               ((and (not (outline-subheadings-p))
                     (not (outline-body-visible-p)))
-               (show-subtree))
+               (outline-show-subtree))
               ((and (outline-body-p)
                     (not (outline-body-visible-p)))
-               (show-entry))
+               (outline-show-entry))
               (t
-               (show-subtree)))))
+               (outline-show-subtree)))))
 
-    (let ((map outline-mode-map))
-      (define-key map (kbd "M-<left>") 'outline-hide-more)
-      (define-key map (kbd "M-<right>") 'outline-show-more)
-      (define-key map (kbd "M-<up>") 'outline-previous-visible-heading)
-      (define-key map (kbd "M-<down>") 'outline-next-visible-heading)
-      (define-key map (kbd "C-c J") 'outline-hide-more)
-      (define-key map (kbd "C-c L") 'outline-show-more)
-      (define-key map (kbd "C-c I") 'outline-previous-visible-heading)
-      (define-key map (kbd "C-c K") 'outline-next-visible-heading))
-
-    (let ((map outline-minor-mode-map))
-      (define-key map (kbd "M-<left>") 'outline-hide-more)
-      (define-key map (kbd "M-<right>") 'outline-show-more)
-      (define-key map (kbd "M-<up>") 'outline-previous-visible-heading)
-      (define-key map (kbd "M-<down>") 'outline-next-visible-heading)
-      (define-key map (kbd "C-c J") 'outline-hide-more)
-      (define-key map (kbd "C-c L") 'outline-show-more)
-      (define-key map (kbd "C-c I") 'outline-previous-visible-heading)
-      (define-key map (kbd "C-c K") 'outline-next-visible-heading))
-
-    (provide 'outline-mode-easy-bindings)
-
-    (add-hook 'outline-mode-hook 'my-outline-easy-bindings)
-    (add-hook 'outline-minor-mode-hook 'my-outline-easy-bindings)
-
-    (defun my-outline-easy-bindings ()
-      (require 'outline-mode-easy-bindings nil t))
-
-    (add-hook 'LaTeX-mode-hook #'outline-minor-mode)))
+    (dolist (map (list outline-mode-map outline-minor-mode-map))
+      (define-key map (kbd "M-<left>")  #'outline-hide-more)
+      (define-key map (kbd "M-<right>") #'outline-show-more)
+      (define-key map (kbd "M-<up>")    #'outline-previous-visible-heading)
+      (define-key map (kbd "M-<down>")  #'outline-next-visible-heading)
+      (define-key map (kbd "C-c J")     #'outline-hide-more)
+      (define-key map (kbd "C-c L")     #'outline-show-more)
+      (define-key map (kbd "C-c I")     #'outline-previous-visible-heading)
+      (define-key map (kbd "C-c K")     #'outline-next-visible-heading))))
 
 ;; ---- EXTRA LISP ----
-(setq lisp-directory (concat user-emacs-directory "lisp"))
-(unless (file-directory-p lisp-directory) (make-directory lisp-directory))
-(add-to-list 'load-path lisp-directory)
+;; not named `lisp-directory', which is a built-in variable
+(defvar my/lisp-directory (expand-file-name "lisp" user-emacs-directory)
+  "Directory of the elisp files which are not in a package archive.")
+(make-directory my/lisp-directory t)
+(add-to-list 'load-path my/lisp-directory)
+
+(defun my/extra-lisp-download (url name hash)
+  "Download and compile the elisp file NAME at URL if it matches HASH."
+  (let ((target (expand-file-name name my/lisp-directory))
+        (tmp (make-temp-file "emacs-extra-lisp")))
+    (unwind-protect
+        (progn
+          (with-timeout (15 (error "Timeout"))
+            (url-copy-file (concat url "/" name) tmp t))
+          (unless (equal hash (with-temp-buffer
+                                (set-buffer-multibyte nil)
+                                (insert-file-contents-literally tmp)
+                                (secure-hash 'sha256 (current-buffer))))
+            (error "Unexpected content"))
+          (copy-file tmp target t)
+          (set-file-modes target #o644)
+          (let ((inhibit-message t))
+            (byte-compile-file target)))
+      (delete-file tmp))))
 
 (defun extra-lisp-load (url name hash)
-  "Load a random elisp file NAME at URL with HASH."
-  (let* ((target (expand-file-name name              lisp-directory))
-         (cached (expand-file-name (concat name "c") lisp-directory)))
-    (if (and (file-exists-p target) (file-exists-p cached))
-        t
+  "Load the elisp file NAME, downloading it from URL if needed.
+The download must match the SHA256 HASH.  Never signal an error."
+  (condition-case err
       (progn
-        (url-copy-file (concat url "/" name) target t)
-        (let ((hash-real (with-temp-buffer
-                           (insert-file-contents-literally target)
-                           (secure-hash 'sha256 (current-buffer)))))
-          (if (equal hash hash-real)
-              (progn (byte-compile-file target) t)
-            (delete-file target) nil))))))
+        (unless (file-exists-p (expand-file-name name my/lisp-directory))
+          (when (>= my/package-failures 3)
+            (error "No network"))
+          (my/extra-lisp-download url name hash))
+        (require (intern (file-name-sans-extension name))))
+    (error
+     (add-to-list 'my/missing-packages
+                  (intern (file-name-sans-extension name)))
+     (message "Could not load %s: %s" name (error-message-string err)))))
 
 ;; --- LACARTE ---
 ;; (extra-lisp-load
 ;;  "https://www.emacswiki.org/emacs/download"
 ;;  "lacarte.el"
 ;;  "3694f37c5c5554882cf98b32b9322d8c243c9856aa735b1022ef30d3f0e954c3")
-;; (require 'lacarte)
 ;; (global-set-key [?\e ?\M-x] 'lacarte-execute-menu-command)
 
 ;; --- VLANG ---
@@ -900,27 +1155,41 @@ https://trey-jackson.blogspot.com/2010/04/emacs-tip-36-abort-minibuffer-when.htm
  "https://raw.githubusercontent.com/naheel-azawy/vlang-mode.el/master"
  "vlang-mode.el"
  "e4554cb6331775afb11dc548485683eb6af96e19640d5ce2a013803e89697d86")
-(require 'vlang-mode)
 
 ;; --- HOLYC ---
 (extra-lisp-load
  "https://raw.githubusercontent.com/naheel-azawy/holyc-mode.el/master"
  "holyc-mode.el"
  "6ce8777e55e01ff852f24f91fbc02b04e50fb0924a0f2df07414ff4e23dc0033")
-(require 'holyc-mode)
 
 ;; --- SMALI ---
 (extra-lisp-load
  "https://raw.githubusercontent.com/strazzere/Emacs-Smali/16c50ca2ab3159fb9f2d9b938ab7cbbf860bd14f"
  "smali-mode.el"
  "a5215884faf3feae341a32455c486077bed2a90d7e19142bc3b371759e89d212")
-(require 'smali-mode)
 
 ;; --- TOUCH ---
 ;; (extra-lisp-load
 ;;  "https://raw.githubusercontent.com/naheel-azawy/touch-handler.el/master"
 ;;  "touch-handler.el"
 ;;  "1876efc5d944ce55000eceb57323304e2cd51a67ca13e2793706a802fe66bd69")
-;; (load (expand-file-name "touch-handler.elc" lisp-directory))
 
-;;; emacs-init.el ends here
+;; ---- PRELOAD ----
+;; The daemon starts once, so load the slow libraries there and not when the
+;; first org, C, or python file is opened.
+(when (and (daemonp) (not my/tiny))
+  (dolist (feature '(org cc-mode python flyspell))
+    (with-demoted-errors "Preload: %S"
+      (require feature nil t)))
+  ;; the link types of org, which include all of gnus
+  (when (fboundp 'org-load-modules-maybe)
+    (with-demoted-errors "Preload: %S"
+      (org-load-modules-maybe))))
+
+(when my/missing-packages
+  (message "edit: %d packages are missing, restart to retry: %s"
+           (length my/missing-packages)
+           (mapconcat #'symbol-name (reverse my/missing-packages) " ")))
+
+(provide 'config-emacs)
+;;; config-emacs.el ends here

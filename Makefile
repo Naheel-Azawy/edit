@@ -16,6 +16,7 @@ install:
 	$(INSTALL_PROGRAM) edit $(DESTDIR)$(DATADIR)/edit
 	ln -sf $(DESTDIR)$(DATADIR)/edit $(DESTDIR)$(BINDIR)/edit
 	$(INSTALL_DATA) config-emacs.el $(DESTDIR)$(DATADIR)/config-emacs.el
+	$(INSTALL_DATA) config-emacs-early.el $(DESTDIR)$(DATADIR)/config-emacs-early.el
 	$(INSTALL_DATA) config-nano.conf $(DESTDIR)$(DATADIR)/config-nano.conf
 
 uninstall:

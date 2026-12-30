@@ -1,2 +1,54 @@
 * edit
 Wrapper over emacs (or nano) with personal config.
+
+Requires emacs 29.1 or newer. Nano is used if emacs is missing or the machine
+has little memory.
+
+** Usage
+#+begin_src sh
+  edit FILE...              # this terminal, or a window if there is none
+  edit --gui FILE...        # new window
+  edit --restart            # apply config changes, without saving
+  edit --setup --no-backup  # reinstall from the package archives
+  edit --help               # everything else
+#+end_src
+
+The commands of the older versions (=edit nw FILE=, =edit kill=, ...) still
+work, unless a file with that name exists.
+
+** Your own backup server
+On a new machine, =edit= downloads the emacs packages as one zip file, which is
+faster than installing them one by one. It comes from =naheel.xyz= by default. To
+use your own server, put this in =~/.profile= and log in again:
+
+#+begin_src sh
+  export EDIT_SERVER=example.com
+  export EDIT_SERVER_USER=alice                # default: your local user name
+  export EDIT_SERVER_PORT=2222                 # default: 22
+  export EDIT_SERVER_DIR=/srv/www/emacs        # default: /var/www/html/emacs
+  # default: https://$EDIT_SERVER/emacs/emacs-latest.zip
+  export EDIT_SERVER_URL=https://example.com/emacs/emacs-latest.zip
+#+end_src
+
+=EDIT_SERVER_DIR= is the directory in the server that =EDIT_SERVER_URL= serves.
+The server needs =ssh=, =rsync=, and a web server. The first time, create an empty
+backup there, since =--push= refuses to write where there is none:
+
+#+begin_src sh
+  ssh -p 2222 alice@example.com \
+      'mkdir -p /srv/www/emacs && touch /srv/www/emacs/emacs-latest.zip'
+#+end_src
+
+Then install the latest packages and upload them:
+
+#+begin_src sh
+  edit --setup --no-backup --push   # deletes ~/.config/emacs, asks first
+  edit --push                       # or upload what is already installed
+#+end_src
+
+The previous backup is kept in the server as =emacs-previous.zip=.
+
+** Troubleshooting
+- Output of the daemon: =~/.cache/edit/emacs-daemon.log=
+- Emacs warnings do not pop up, they are in the =*Warnings*= buffer
+- Packages that failed to install: =M-x my/report-missing-packages=

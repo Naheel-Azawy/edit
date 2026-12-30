@@ -9,47 +9,243 @@ HERE=$(dirname "$BINPATH")
 
 XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
 XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
 
-EMACS_BACKUP=https://naheel.xyz/emacs/emacs-latest.zip
+# Server of the emacs packages backup, set these to use another one
+EDIT_SERVER=${EDIT_SERVER:-naheel.xyz}
+EDIT_SERVER_PORT=${EDIT_SERVER_PORT:-22}
+EDIT_SERVER_USER=${EDIT_SERVER_USER:-$(id -un)}
+EDIT_SERVER_DIR=${EDIT_SERVER_DIR:-/var/www/html/emacs}
+EDIT_SERVER_URL=${EDIT_SERVER_URL:-https://$EDIT_SERVER/emacs/emacs-latest.zip}
 
-LD_LIBRARY_PATH= # to fix miniconda issues
+unset LD_LIBRARY_PATH # to fix miniconda issues
 export TERM='screen-256color'
 
 # EMACS ###############################################################
 
-emacs_daemon()   { emacsclient -e 0 >/dev/null || emacs --daemon "$@"; }
-emacs_die()      { emacsclient -e '(kill-emacs)'; }
-emacs_client()   { emacs_daemon; emacsclient "$@"; }
+emacs_running()  { emacsclient -e 0 >/dev/null 2>&1; }
+emacs_daemon()   {
+    emacs_running && return 0
+    log="$XDG_CACHE_HOME/edit/emacs-daemon.log"
+    mkdir -p "$XDG_CACHE_HOME/edit"
+    : >"$log"
+    emacs_progress "$log" $$ &
+    progress=$!
+    # the daemon detaches itself early, so Ctrl-C does not reach it
+    trap 'emacs_abort "$log"; exit 130' INT TERM
+    emacs --daemon "$@" >>"$log" 2>&1
+    ret=$?
+    trap - INT TERM
+    # let it print the last lines
+    echo 'edit: end' >>"$log"
+    wait "$progress"
+    if [ "$ret" != 0 ]; then
+        # another call may have started it in the meantime
+        emacs_running && return 0
+        cat "$log" >&2
+        echo "Failed to start the emacs daemon, see $log" >&2
+        return 1
+    fi
+}
+# Print the lines of the log file $1 that start with "edit: ", until "edit: end"
+# or until the process $2 is gone
+emacs_progress() {
+    n=0
+    while kill -0 "$2" 2>/dev/null; do
+        lines=$(sed -n 's/^edit: //p' "$1")
+        total=$(printf '%s' "$lines" | grep -c '')
+        if [ "$total" -gt "$n" ]; then
+            printf '%s\n' "$lines" | tail -n "+$((n + 1))" | grep -vx end >&2
+            n=$total
+        fi
+        [ "$(printf '%s\n' "$lines" | tail -n 1)" = end ] && return
+        sleep 0.2
+    done
+}
+# Stop the emacs that is starting, its pid is in the log file $1
+emacs_abort() {
+    pid=$(sed -n 's/^edit-pid: \([0-9][0-9]*\)$/\1/p' "$1")
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null
+    echo 'Interrupted, "edit --daemon" continues the installation' >&2
+}
+emacs_die()      { ! emacs_running || emacsclient -e '(kill-emacs)' >/dev/null; }
+emacs_client()   { emacs_daemon && emacsclient "$@"; }
 emacs_gui()      { emacs_client -c "$@"; }
 emacs_existing() { emacs_client -n "$@"; }
-emacs_tnw()      { exec theterm "$BINPATH" emacs_nw "$@"; }
+emacs_tnw()      { exec theterm "$BINPATH" --terminal "$@"; }
 emacs_nw()       {
-    tmux set automatic-rename off 2>/dev/null
+    tmux_rename off
     if [ -n "$BIDI" ]; then
-        exec bicon.bin --reshape-only "$BINPATH" c -nw "$@" 2>/dev/null
+        exec bicon.bin --reshape-only "$BINPATH" --client -nw "$@" 2>/dev/null
     else
         emacs_client -nw "$@"
     fi
-    tmux set automatic-rename on 2>/dev/null
+    ret=$?
+    tmux_rename on
+    return $ret
+}
+
+# Without a target, tmux would change an unrelated session when outside of tmux
+tmux_rename() {
+    [ -n "$TMUX" ] && [ -n "$TMUX_PANE" ] || return 0
+    tmux set -w -t "$TMUX_PANE" automatic-rename "$1" 2>/dev/null
+}
+
+# Same order as emacs
+emacs_dir() {
+    if [ -e "$HOME/.emacs.d" ]; then
+        echo "$HOME/.emacs.d"
+    else
+        echo "$XDG_CONFIG_HOME/emacs"
+    fi
+}
+
+# Zip the installed packages to the file $1, replacing it
+emacs_zip() {
+    command -v zip >/dev/null || { echo 'zip is not installed' >&2; return 1; }
+    (
+        cd "$(emacs_dir)" || exit 1
+        [ -d elpa ] || { echo "No packages in $PWD" >&2; exit 1; }
+        [ -d lisp ] && set -- "$1" lisp
+        rm -f "$1"
+        # S.* are the sockets of gpg-agent
+        zip -q -r "$1" elpa ${2:+"$2"} -x 'elpa/gnupg/S.*'
+    )
 }
 
 emacs_backup() {
-    date=$(date +%Y%m%d)
-    there="$PWD"
-    (
-        cd "$XDG_CONFIG_HOME/emacs" || return 1
-        zip -r "$there/emacs-$date.zip" elpa lisp
-    )
+    file="$PWD/emacs-$(date +%Y%m%d).zip"
+    emacs_zip "$file" && echo "$file"
+}
+
+shquote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+# Zip the installed packages and make them the backup in the server.
+emacs_push() {
+    # these end up in commands
+    case "$EDIT_SERVER_USER" in -*|*[!A-Za-z0-9._-]*)
+        die_usage "invalid EDIT_SERVER_USER: $EDIT_SERVER_USER" ;; esac
+    case "$EDIT_SERVER" in -*|*[!A-Za-z0-9.-]*)
+        die_usage "invalid EDIT_SERVER: $EDIT_SERVER" ;; esac
+    case "$EDIT_SERVER_PORT" in *[!0-9]*)
+        die_usage "invalid EDIT_SERVER_PORT: $EDIT_SERVER_PORT" ;; esac
+    case "$EDIT_SERVER_DIR" in -*)
+        die_usage "invalid EDIT_SERVER_DIR: $EDIT_SERVER_DIR" ;; esac
+
+    for cmd in emacs zip rsync ssh curl; do
+        command -v "$cmd" >/dev/null ||
+            { echo "$cmd is not installed" >&2; return 1; }
+    done
+
+    # never replace a good backup by an incomplete one
+    emacs_daemon || return
+    missing=$(emacsclient -e my/missing-packages) || return
+    if [ "$missing" != nil ]; then
+        echo "Not pushed, these packages are missing: $missing" >&2
+        echo 'Retry after "edit --restart"' >&2
+        return 1
+    fi
+
+    tmp=$(mktemp -d /tmp/edit-push-XXXXXX) || return
+    trap 'rm -rf "$tmp"; exit 130' INT TERM
+    push_upload
+    ret=$?
+    ssh -o ControlPath="$tmp/ssh" -O exit "$EDIT_SERVER" 2>/dev/null
+    trap - INT TERM
+    rm -rf "$tmp"
+    return $ret
+}
+
+push_upload() {
+    echo "Zipping the packages of $(emacs --version | head -n 1)..."
+    emacs_zip "$tmp/new.zip" || return
+
+    # share one connection, to ask for the password only once
+    opts="-p $EDIT_SERVER_PORT -o ControlMaster=auto -o ControlPersist=60"
+    opts="$opts -o ControlPath=$tmp/ssh"
+    host="$EDIT_SERVER_USER@$EDIT_SERVER"
+    dir=$(shquote "$EDIT_SERVER_DIR")
+
+    echo "Connecting to $host, port $EDIT_SERVER_PORT..."
+    # shellcheck disable=SC2086,SC2029 # split here, expanded here
+    ssh $opts "$host" "test -e $dir/emacs-latest.zip"
+    case $? in
+        0) ;;
+        255) return 1 ;; # ssh explains
+        *)
+            echo "No emacs-latest.zip in $EDIT_SERVER_DIR of $EDIT_SERVER." \
+                 "Set EDIT_SERVER_DIR to the right directory" >&2
+            return 1 ;;
+    esac
+
+    # upload to another name, so that the backup is always a complete file
+    rsync -s --chmod=F644 --progress -e "ssh $opts" \
+          "$tmp/new.zip" "$host:$EDIT_SERVER_DIR/emacs-new.zip" || return
+    # shellcheck disable=SC2086,SC2029
+    ssh $opts "$host" "cd $dir &&
+        cp -p emacs-latest.zip emacs-previous.zip &&
+        mv -f emacs-new.zip emacs-latest.zip" || return
+
+    url=$EDIT_SERVER_URL
+    if curl -fsSL "$url" -o "$tmp/check.zip" &&
+            cmp -s "$tmp/new.zip" "$tmp/check.zip"; then
+        echo "Pushed, $url is up to date. The old one is emacs-previous.zip"
+    else
+        echo "Uploaded to $EDIT_SERVER_DIR, but $url does not have the new file." \
+             "Check EDIT_SERVER_DIR, EDIT_SERVER_URL, and the cache of the server" >&2
+        return 1
+    fi
+}
+
+# Whether the file $1 has nothing but what emacs_loaders writes for the config
+# file named $2, from any location
+is_loader() {
+    [ -s "$1" ] && ! grep -qvE \
+        "^(;;; -\*- lexical-binding: t; -\*-|\(load \"[^\"]*/$2\"( nil t| t t)?\))\$" \
+        "$1"
+}
+
+# Write the files that load the config. Files written by the user are kept.
+emacs_loaders() {
+    dir=$1
+    cookie=';;; -*- lexical-binding: t; -*-'
+    # also when it is ours but outdated, or for a config in another location
+    if [ ! -e "$dir/init.el" ] ||
+           is_loader "$dir/init.el" 'config-emacs\.el'; then
+        printf '%s\n(load "%s/config-emacs.el" nil t)\n' \
+               "$cookie" "$HERE" > "$dir/init.el"
+    fi
+    # only next to our own init.el
+    if grep -qF "\"$HERE/config-emacs.el\"" "$dir/init.el" &&
+            { [ ! -e "$dir/early-init.el" ] ||
+              is_loader "$dir/early-init.el" 'config-emacs-early\.el'; }; then
+        printf '%s\n(load "%s/config-emacs-early.el" t t)\n' \
+               "$cookie" "$HERE" > "$dir/early-init.el"
+    fi
+}
+
+emacs_download() {
+    tmp=$(mktemp /tmp/emacs-backup-XXXXXX.zip)
+    echo "Downloading latest emacs backup from $EDIT_SERVER_URL..."
+    if curl -fL "$EDIT_SERVER_URL" -o "$tmp"; then
+        unzip -q "$tmp" -d "$XDG_CONFIG_HOME/emacs"
+    else
+        echo 'No backup, emacs will install the packages itself.' >&2
+    fi
+    rm -f "$tmp"
 }
 
 emacs_prepare() {
     if [ -z "$FRESH" ]; then
-        [ -e "$XDG_CONFIG_HOME/emacs" ] ||
-            [ -e "$HOME/.emacs.d" ] && return 0
+        if [ -e "$XDG_CONFIG_HOME/emacs" ] || [ -e "$HOME/.emacs.d" ]; then
+            [ -d "$(emacs_dir)" ] && emacs_loaders "$(emacs_dir)"
+            return 0
+        fi
     fi
-    if [ -e "$XDG_CONFIG_HOME/emacs" ]; then
+    # nothing to lose in an empty directory
+    if [ -n "$(ls -A "$XDG_CONFIG_HOME/emacs" 2>/dev/null)" ]; then
         printf '%s already exists. ' "$XDG_CONFIG_HOME/emacs"
-        printf 'Delete and redownload? [y/N] '
+        printf 'Delete it and close emacs without saving? [y/N] '
         read -r inp
         if [ "$inp" != y ]; then
             return 1
@@ -58,69 +254,122 @@ emacs_prepare() {
     emacsclient -e '(kill-emacs)' >/dev/null 2>/dev/null
     rm -rf "$XDG_CONFIG_HOME/emacs"
     mkdir -p "$XDG_CONFIG_HOME/emacs"
-    tmp=$(mktemp /tmp/emacs-backup-XXXXXX.zip)
-    echo "Downloading latest emacs backup from $EMACS_BACKUP..."
-    if curl -fL "$EMACS_BACKUP" -o "$tmp"; then
-        unzip -q "$tmp" -d "$XDG_CONFIG_HOME/emacs"
-        rm -f "$tmp"
-    else
-        rm -f "$tmp"
-    fi
-    printf '(load "%s/config-emacs.el")\n' "$HERE" > \
-           "$XDG_CONFIG_HOME/emacs/init.el"
+    [ -n "$NO_BACKUP" ] || emacs_download
+    emacs_loaders "$XDG_CONFIG_HOME/emacs"
 }
 
 # NANO ################################################################
 
 nano_client()   { exec nano "$@"; }
-nano_tnw()      { exec theterm "$BINPATH" nw "$@"; }
+nano_tnw()      { exec theterm "$BINPATH" --nano --terminal "$@"; }
 nano_gui()      { tnw "$@"; }
 nano_existing() { gui "$@"; }
 nano_nw()       { client "$@"; }
 nano_prepare()  {
     [ -z "$FRESH" ] && [ -e "$HOME/.nanorc" ] && return 0
-    echo 'Writting nanorc...'
+    echo 'Writing nanorc...'
     cp -f "$HERE/config-nano.conf" "$HOME/.nanorc"
 }
 
 #######################################################################
 
 mem() {
-    kb=$(sed -rn 's/MemTotal: +([0-9]+) kB/\1/p' /proc/meminfo)
-    echo $((kb / 1000000))
+    # assume enough memory where /proc does not exist
+    kb=$(sed -rn 's/MemTotal: +([0-9]+) kB/\1/p' /proc/meminfo 2>/dev/null)
+    echo $((${kb:-8000000} / 1000000))
 }
 
 mk_desktop() {
-    [ -f "$XDG_DATA_HOME/applications/editor.desktop" ] && return
+    # replace the files of the older versions, but not if modified
+    desktop="$XDG_DATA_HOME/applications/editor.desktop"
+    [ -e "$desktop" ] && ! grep -qx 'Exec=edit g %F' "$desktop" && return
     mkdir -p "$XDG_DATA_HOME/applications/"
     {
         echo '[Desktop Entry]'
+        echo 'Type=Application'
         echo 'Name=Editor'
         echo 'Comment=Edit text'
         echo 'MimeType=text/english;text/plain;text/x-makefile;text/x-c++hdr;text/x-c++src;text/x-chdr;text/x-csrc;text/x-java;text/x-moc;text/x-pascal;text/x-tcl;text/x-tex;application/x-shellscript;text/x-c;text/x-c++;'
-        echo 'Exec=edit g %F'
+        echo 'Exec=edit --gui -- %F'
         echo 'Icon=emacs'
         echo 'Categories=Development;TextEditor;'
     } > "$XDG_DATA_HOME/applications/editor.desktop"
 }
 
-init_all() {
-     FRESH=1
-     nano_prepare
-     emacs_prepare
+emacs_d_check() {
+    [ -e "$HOME/.emacs.d" ] || return 0
+    echo "Move $HOME/.emacs.d away first, emacs prefers it over" \
+         "$XDG_CONFIG_HOME/emacs" >&2
+    return 1
 }
 
-main() {
-    force_nano=
-    FRESH=
-    while [ "$1" = --nano ] || [ "$1" = --fresh ]; do
-        case "$1" in
-            --nano)  force_nano=1 ;;
-            --fresh) FRESH=1      ;;
-        esac
-        shift
-    done
+# Reinstall the configs of emacs and nano
+setup() {
+    FRESH=1
+    if command -v emacs >/dev/null; then
+        emacs_d_check && emacs_prepare && nano_prepare && emacs_daemon
+    else
+        nano_prepare
+    fi
+}
 
+usage() {
+    cat <<EOF
+Usage: edit [OPTION]... [+LINE] [FILE]...
+       edit --client ARG...
+
+Edit files with emacs, or with nano if emacs is missing or the machine has
+little memory. Without options, open in this terminal, or in a window if there
+is no terminal.
+
+Where to open:
+  -t, --terminal      in this terminal
+  -w, --new-terminal  in a new terminal window
+  -g, --gui           in a new graphical window
+  -e, --existing      in an emacs window that is already open
+
+Emacs daemon:
+  -d, --daemon        start it, happens by itself when needed
+  -r, --restart       restart it to apply config changes, WITHOUT SAVING
+  -k, --kill          stop it, WITHOUT SAVING
+
+Setup:
+      --setup         delete and reinstall the emacs and nano configs
+      --no-backup     install the emacs packages from the package archives,
+                      not from the backup in the server
+      --zip-packages  zip the installed emacs packages in this directory
+      --push          zip the installed emacs packages and make them the backup
+                      in the server. After --setup if both are used
+
+Other:
+      --nano          use nano
+      --client        pass all of the following arguments to emacsclient
+      --              all of the following arguments are files
+  -h, --help          show this help
+
+Environment variables:
+  TINY=t               skip the heavy emacs packages
+  FONT, FONT_SIZE_NUM  font of the emacs windows
+  ORG_TODO             org agenda file
+  TERMINAL             terminal in which emacs runs programs
+
+Server of the emacs packages backup, with the current values:
+  EDIT_SERVER          $EDIT_SERVER
+  EDIT_SERVER_URL      $EDIT_SERVER_URL
+  EDIT_SERVER_USER     $EDIT_SERVER_USER
+  EDIT_SERVER_PORT     $EDIT_SERVER_PORT
+  EDIT_SERVER_DIR      $EDIT_SERVER_DIR
+The last three are the ssh login and the directory of the backup for --push.
+EOF
+}
+
+die_usage() {
+    echo "edit: $1" >&2
+    echo 'Try "edit --help"' >&2
+    exit 2
+}
+
+select_editor() {
     if [ -n "$force_nano" ] ||
            ! command -v emacs >/dev/null ||
            [ "$(mem)" -le 2 ]; then
@@ -142,27 +391,138 @@ main() {
         nw()       { emacs_nw       "$@"; }
         prepare()  { emacs_prepare      ; }
     fi
+}
 
+open_auto() {
+    if [ "$EMACS_VTERM_PATH" ] && [ $# != 0 ]; then
+        existing "$@"
+    elif [ -t 0 ]; then
+        nw "$@"
+    else
+        gui "$@"
+    fi
+}
+
+# Commands of the older versions, their arguments are passed as they are.
+# Return 1 if $1 is not one of them.
+old_command() {
+    # an existing file is more likely to be what is meant
+    [ -f "$1" ] && return 1
+    case "$1" in
+        prepare-all|prepare-fresh|emacs-backup) ;;
+        d|daemon|k|kill|die|c|client|e|existing) ;;
+        g|gui|n|nw|t|tnw) ;;
+        *) return 1 ;;
+    esac
+    cmd=$1
+    shift
+    select_editor
     mk_desktop
-    CMD="$1"
-    case "$CMD" in
-        prepare-all)  init_all                        ;;
-        emacs-backup) emacs_backup                    ;;
-        d|daemon)     prepare; shift && daemon   "$@" ;;
-        k|kill|die)                     die           ;;
-        c|client)     prepare; shift && client   "$@" ;;
-        e|existing)            shift && existing "$@" ;;
-        g|gui)        prepare; shift && gui      "$@" ;;
-        n|nw)         prepare; shift && nw       "$@" ;;
-        t|tnw)        prepare; shift && tnw      "$@" ;;
+    case "$cmd" in
+        prepare-all)   setup            ;;
+        prepare-fresh) NO_BACKUP=1; setup ;;
+        emacs-backup)  emacs_backup     ;;
+        k|kill|die)    die              ;;
+        d|daemon)      prepare; daemon   "$@" ;;
+        c|client)      prepare; client   "$@" ;;
+        e|existing)    prepare; existing "$@" ;;
+        g|gui)         prepare; gui      "$@" ;;
+        n|nw)          prepare; nw       "$@" ;;
+        t|tnw)         prepare; tnw      "$@" ;;
+    esac
+    exit
+}
+
+set_action() {
+    [ -z "$action" ] || [ "$action" = "$1" ] ||
+        die_usage "--$action and --$1 can not be used together"
+    action=$1
+}
+
+main() {
+    force_nano=
+    FRESH=
+    NO_BACKUP=
+    action=     # what to do instead of opening files
+    where=auto  # function that opens the files
+    rest=       # how to take the rest of the arguments
+    first=1
+    push=       # update the backup in the server
+    # move the files to the end while removing the options
+    for arg do
+        shift
+        if [ "$rest" = raw ]; then
+            set -- "$@" "$arg"
+            continue
+        elif [ "$rest" = files ]; then
+            # so that the editor does not take it as an option
+            case "$arg" in [-+]*) arg="./$arg" ;; esac
+            set -- "$@" "$arg"
+            continue
+        fi
+        case "$arg" in
+            -h|--help)         usage; exit 0        ;;
+            -t|--terminal)     where=nw             ;;
+            -w|--new-terminal) where=tnw            ;;
+            -g|--gui)          where=gui            ;;
+            -e|--existing)     where=existing       ;;
+            -d|--daemon)       set_action daemon    ;;
+            -r|--restart)      set_action restart   ;;
+            -k|--kill)         set_action kill      ;;
+            --setup)           set_action setup     ;;
+            --zip-packages)    set_action zip-packages ;;
+            --push)            push=1               ;;
+            --client)          set_action client; rest=raw ;;
+            --no-backup)       NO_BACKUP=1          ;;
+            --nano)            force_nano=1         ;;
+            --fresh)           FRESH=1              ;; # older versions
+            --)                rest=files           ;;
+            -*)                die_usage "unknown option: $arg" ;;
+            *)
+                if [ -n "$first" ]; then
+                    first=
+                    # "$@" has the unprocessed arguments here
+                    [ -n "$action" ] || [ "$where" != auto ] ||
+                        old_command "$arg" "$@"
+                fi
+                set -- "$@" "$arg" ;;
+        esac
+    done
+
+    if [ -n "$push" ]; then
+        # the packages that were just downloaded are not worth pushing
+        [ "$action" != setup ] || [ -n "$NO_BACKUP" ] ||
+            die_usage '--setup needs --no-backup when used with --push'
+        [ "$action" = setup ] || set_action push
+    fi
+    if [ -n "$action" ] && [ "$action" != client ]; then
+        [ "$where" = auto ] ||
+            die_usage "--$action does not open files"
+        [ $# = 0 ] || die_usage "--$action does not take files: $1"
+    fi
+    if [ "$where" = existing ] && [ $# = 0 ]; then
+        die_usage '--existing needs a file'
+    fi
+
+    select_editor
+    mk_desktop
+    case "$action" in
+        setup)
+            setup || return
+            [ -z "$push" ] || emacs_push
+            return ;;
+        push)         emacs_push;   return ;;
+        zip-packages) emacs_backup; return ;;
+        kill)         die;          return ;;
+        restart)      die || return        ;;
+    esac
+    prepare
+    case "$action" in
+        daemon|restart) daemon      ;;
+        client)         client "$@" ;;
         *)
-            if [ "$EMACS_VTERM_PATH" ]; then
-                existing "$@"
-            elif [ -t 0 ]; then
-                nw "$@"
-            else
-                gui "$@"
-            fi ;;
+            [ "$where" = auto ] && where=open_auto
+            "$where" "$@" ;;
     esac
 }
 
