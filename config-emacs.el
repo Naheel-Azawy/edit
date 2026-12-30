@@ -703,7 +703,42 @@ https://www.emacswiki.org/emacs/NoTabs"
 (use-package multiple-cursors
   :bind ("C-]" . mc/mark-next-like-this)
   :custom-face
-  (mc/cursor-face ((t (:background "black" :foreground "white")))))
+  ;; the second one is for when the cursor is a bar
+  (mc/cursor-face     ((t (:background "#ffaf00" :foreground "black"
+                          :inverse-video nil))))
+  (mc/cursor-bar-face ((t (:background "#ffaf00" :height 1)))))
+
+;; By default, every command that is new to multiple-cursors asks "Do ... for
+;; all cursors?".  Instead, run it for all cursors, except for commands that
+;; work on the whole buffer, on windows, or on files.
+(defvar my/mc-once-regexp
+  (concat
+   "\\`\\(?:"
+   (regexp-opt
+    '("helm" "isearch" "anzu" "vr/" "iedit" "query-replace" "replace-"
+      "xref-" "undo" "mouse-" "scroll-" "pixel-scroll" "recenter" "text-scale"
+      "windmove" "other-" "split-" "delete-window" "delete-other" "delete-frame"
+      "find-" "save-" "write-" "revert-" "sudo-" "switch-" "next-buffer"
+      "previous-buffer" "kill-buffer" "kill-current-buffer" "kill-emacs"
+      "suspend" "mark-whole-buffer" "beginning-of-buffer" "end-of-buffer"
+      "run-program" "scad-" "compile" "recompile" "shell-command"
+      "async-shell-command" "eval-" "describe-" "toggle-" "menu-bar" "tmm-"
+      "origami" "outline" "flycheck" "flyspell" "git-gutter" "lsp" "magit"
+      "org-export" "org-agenda" "TeX-command" "customize" "package-"
+      "keyboard-escape-quit" "mc/" "ignore" "infer-" "tabs-indentation-style"
+      "insert-c-"
+      ;; these only wait for the second key of C-c and C-x.  The actual copy
+      ;; and cut come after them, and run for all cursors
+      "cua--prefix" "cua-copy-handler" "cua-cut-handler"))
+   "\\)\\|-mode\\'")
+  "Commands that run only once when there are multiple cursors.")
+(defun my/mc-run-for-all-p (command)
+  "Non-nil if COMMAND should run for all of the multiple cursors."
+  (not (string-match-p my/mc-once-regexp (symbol-name command))))
+(with-eval-after-load 'multiple-cursors-core
+  (advice-add 'mc/prompt-for-inclusion-in-whitelist
+              :override #'my/mc-run-for-all-p)
+  (setq mc/always-repeat-command t))
 
 ;; ---- ORIGAMI ----
 (use-package origami
