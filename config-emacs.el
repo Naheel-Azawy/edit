@@ -1189,7 +1189,7 @@ The download must match the SHA256 HASH.  Never signal an error."
 (extra-lisp-load
  "https://raw.githubusercontent.com/naheel-azawy/vlang-mode.el/master"
  "vlang-mode.el"
- "e4554cb6331775afb11dc548485683eb6af96e19640d5ce2a013803e89697d86")
+ "1806bd479e47773a3f91f13ccd6e15b3aa4088dd83c38c4d9a139db153513b2f")
 
 ;; --- HOLYC ---
 (extra-lisp-load
