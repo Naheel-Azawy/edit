@@ -1,0 +1,20 @@
+# Maintainer: Naheel Azawy
+pkgname=edit
+pkgver=0.1
+pkgrel=1
+pkgdesc="Small interface to emacs, or nano, with its config"
+arch=(any)
+url=https://github.com/Naheel-Azawy/edit
+license=(GPL-3.0-or-later)
+depends=(emacs curl unzip)
+optdepends=('theterm: open in a terminal window'
+	'nano: used without emacs or with little memory'
+	'zip: backup of the emacs packages'
+	'rsync: push the backup to a server')
+source=()
+
+# Builds the source tree this file is in
+package() {
+	cd "$startdir/../.."
+	make PREFIX=/usr DESTDIR="$pkgdir" install
+}
